@@ -1,0 +1,450 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable Security Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isActiveEmployee(adminUid) {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/workspaces/$(adminUid)/devices/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/workspaces/$(adminUid)/devices/$(request.auth.uid)).data.status == 'active';
+    }
+
+    function hasValidPairingKey(pairingKey, adminUid) {
+      return isValidId(pairingKey) &&
+        exists(/databases/$(database)/documents/pairingCodes/$(pairingKey)) &&
+        get(/databases/$(database)/documents/pairingCodes/$(pairingKey)).data.adminUid == adminUid;
+    }
+
+    function isCategoryAllowedForEmployee(adminUid, categoryId) {
+      return exists(/databases/$(database)/documents/workspaces/$(adminUid)/config/stockMeta) &&
+        categoryId in get(/databases/$(database)/documents/workspaces/$(adminUid)/config/stockMeta).data.allowedCategories;
+    }
+
+    // --- Standalone Validation Helpers ---
+    function isValidWorkspace(data) {
+      return data.adminUid is string && data.adminUid.size() >= 1 && data.adminUid.size() <= 128 &&
+        data.adminEmail is string && data.adminEmail.size() >= 3 && data.adminEmail.size() <= 150 &&
+        data.workspaceName is string && data.workspaceName.size() >= 1 && data.workspaceName.size() <= 80 &&
+        data.pinHash is string && data.pinHash.size() >= 32 && data.pinHash.size() <= 128 &&
+        data.pinSalt is string && data.pinSalt.size() >= 8 && data.pinSalt.size() <= 64 &&
+        data.pairingKey is string && data.pairingKey.size() >= 32 && data.pairingKey.size() <= 128 &&
+        data.lanSecret is string && data.lanSecret.size() >= 16 && data.lanSecret.size() <= 128 &&
+        data.pinVersion is int && data.pinVersion >= 1 && data.pinVersion <= 100000 &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidPairingCode(data) {
+      return data.adminUid is string && data.adminUid.size() >= 1 && data.adminUid.size() <= 128 &&
+        data.workspaceName is string && data.workspaceName.size() >= 1 && data.workspaceName.size() <= 80 &&
+        data.lanSecret is string && data.lanSecret.size() >= 16 && data.lanSecret.size() <= 128 &&
+        data.pinVersion is int && data.pinVersion >= 1 && data.pinVersion <= 100000 &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidCatalog(data) {
+      return data.adminUid is string && data.adminUid.size() >= 1 && data.adminUid.size() <= 128 &&
+        data.commodities is list && data.commodities.size() <= 100 &&
+        (data.commodities.size() == 0 || data.commodities[0] is map) &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidStockMeta(data) {
+      return data.adminUid is string && data.adminUid.size() >= 1 && data.adminUid.size() <= 128 &&
+        data.allowedCategories is list && data.allowedCategories.size() <= 20 &&
+        (data.allowedCategories.size() == 0 || data.allowedCategories[0] is string) &&
+        data.totalItems is int && data.totalItems >= 0 && data.totalItems <= 20000 &&
+        data.lastStockUpdatedAt is timestamp && data.lastStockUpdatedAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidStockBucket(data, categoryId) {
+      return data.adminUid is string && data.adminUid.size() >= 1 && data.adminUid.size() <= 128 &&
+        data.categoryId is string && data.categoryId == categoryId && data.categoryId.size() <= 40 &&
+        data.items is list && data.items.size() <= 2000 &&
+        (data.items.size() == 0 || data.items[0] is map) &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidStockOverrides(data) {
+      return data.adminUid is string && data.adminUid.size() >= 1 && data.adminUid.size() <= 128 &&
+        data.overridesByItemKey is map && data.overridesByItemKey.size() <= 5000 &&
+        data.overridesByName is map && data.overridesByName.size() <= 5000 &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidAppUpdate(data) {
+      return data.adminUid is string && data.adminUid.size() >= 1 && data.adminUid.size() <= 128 &&
+        data.targetVersionCode is int && data.targetVersionCode >= 1 && data.targetVersionCode <= 100000000 &&
+        data.targetVersionName is string && data.targetVersionName.size() >= 1 && data.targetVersionName.size() <= 40 &&
+        data.testingTrack is string && data.testingTrack in ['INTERNAL_TESTING', 'CLOSED_TESTING', 'OPEN_TESTING', 'PRODUCTION'] &&
+        data.playStoreUrl is string && data.playStoreUrl.size() >= 12 && data.playStoreUrl.size() <= 500 &&
+        data.playStoreUrl.matches('^https://.*') &&
+        (!('releaseNotes' in data) || (data.releaseNotes is string && data.releaseNotes.size() <= 500)) &&
+        data.pushId is string && data.pushId.size() >= 4 && data.pushId.size() <= 64 &&
+        data.pushedAt is timestamp && data.pushedAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidDevice(data) {
+      return data.adminUid is string && data.adminUid.size() >= 1 && data.adminUid.size() <= 128 &&
+        data.employeeUid is string && data.employeeUid.size() >= 1 && data.employeeUid.size() <= 128 &&
+        data.employeeEmail is string && data.employeeEmail.size() >= 3 && data.employeeEmail.size() <= 150 &&
+        data.deviceLabel is string && data.deviceLabel.size() >= 1 && data.deviceLabel.size() <= 60 &&
+        data.pairingKey is string && data.pairingKey.size() >= 32 && data.pairingKey.size() <= 128 &&
+        data.status is string && data.status in ['active', 'revoked'] &&
+        data.pinVersion is int && data.pinVersion >= 1 && data.pinVersion <= 100000 &&
+        (!('lastSeenIp' in data) || (data.lastSeenIp is string && data.lastSeenIp.size() <= 45)) &&
+        (!('lastSeenPort' in data) || (data.lastSeenPort is int && data.lastSeenPort >= 0 && data.lastSeenPort <= 65535)) &&
+        (!('appVersionCode' in data) || (data.appVersionCode is int && data.appVersionCode >= 0 && data.appVersionCode <= 100000000)) &&
+        (!('appVersionName' in data) || (data.appVersionName is string && data.appVersionName.size() <= 40)) &&
+        data.pairedAt is timestamp && data.pairedAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidPendingTicket(data) {
+      return data.adminUid is string && data.adminUid.size() >= 1 && data.adminUid.size() <= 128 &&
+        data.employeeUid is string && data.employeeUid.size() >= 1 && data.employeeUid.size() <= 128 &&
+        data.employeeName is string && data.employeeName.size() >= 1 && data.employeeName.size() <= 80 &&
+        data.depositorName is string && data.depositorName.size() >= 1 && data.depositorName.size() <= 100 &&
+        data.commodityId is string && data.commodityId.size() >= 1 && data.commodityId.size() <= 64 &&
+        data.commodityName is string && data.commodityName.size() >= 1 && data.commodityName.size() <= 80 &&
+        data.sackThresholdKg is number && data.sackThresholdKg > 0 && data.sackThresholdKg <= 10000 &&
+        data.autoSackTareKg is number && data.autoSackTareKg >= 0 && data.autoSackTareKg <= 1000 &&
+        data.mode is string && data.mode in ['NOTA_30', 'NOTA_300'] &&
+        data.weights is list && data.weights.size() >= 1 && data.weights.size() <= 300 && data.weights[0] is number &&
+        data.totalBrutoKg is number && data.totalBrutoKg > 0 && data.totalBrutoKg <= 1000000 &&
+        data.totalSacks is int && data.totalSacks >= 1 && data.totalSacks <= 600 &&
+        data.status is string && data.status == 'PENDING' &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidApprovedTicket(data) {
+      return data.adminUid is string && data.adminUid.size() >= 1 && data.adminUid.size() <= 128 &&
+        data.depositorName is string && data.depositorName.size() >= 1 && data.depositorName.size() <= 100 &&
+        data.commodityId is string && data.commodityId.size() >= 1 && data.commodityId.size() <= 64 &&
+        data.commodityName is string && data.commodityName.size() >= 1 && data.commodityName.size() <= 80 &&
+        data.sackThresholdKg is number && data.sackThresholdKg > 0 && data.sackThresholdKg <= 10000 &&
+        data.mode is string && data.mode in ['NOTA_30', 'NOTA_300'] &&
+        data.weights is list && data.weights.size() >= 1 && data.weights.size() <= 300 && data.weights[0] is number &&
+        data.totalBrutoKg is number && data.totalBrutoKg > 0 && data.totalBrutoKg <= 1000000 &&
+        data.totalSacks is int && data.totalSacks >= 1 && data.totalSacks <= 600 &&
+        data.sackTareKg is number && data.sackTareKg >= 0 && data.sackTareKg <= 100000 &&
+        data.moistureDeductionKg is number && data.moistureDeductionKg >= 0 && data.moistureDeductionKg <= 100000 &&
+        data.impurityDeductionKg is number && data.impurityDeductionKg >= 0 && data.impurityDeductionKg <= 100000 &&
+        data.nettoKg is number && data.nettoKg >= 0 && data.nettoKg <= 1000000 &&
+        (!('adminNote' in data) || (data.adminNote is string && data.adminNote.size() <= 500)) &&
+        data.weigherName is string && data.weigherName.size() >= 1 && data.weigherName.size() <= 80 &&
+        data.approvedAt is timestamp && data.approvedAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidAlert(data) {
+      return data.adminUid is string && data.adminUid.size() >= 1 && data.adminUid.size() <= 128 &&
+        data.targetEmployeeUid is string && data.targetEmployeeUid.size() >= 1 && data.targetEmployeeUid.size() <= 128 &&
+        data.targetDeviceLabel is string && data.targetDeviceLabel.size() >= 1 && data.targetDeviceLabel.size() <= 60 &&
+        data.message is string && data.message.size() >= 1 && data.message.size() <= 300 &&
+        data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 80 &&
+        data.deliveryChannel is string && data.deliveryChannel in ['LAN', 'FIRESTORE'] &&
+        data.status is string && data.status in ['unread', 'read'] &&
+        data.sentAt is timestamp && data.sentAt <= request.time &&
+        (!('acknowledgedAt' in data) || (data.acknowledgedAt is timestamp && data.acknowledgedAt <= request.time)) &&
+        (!('alertType' in data) || (data.alertType is string && data.alertType in ['TEXT', 'ORDER_INVOICE'])) &&
+        (!('invoiceNumber' in data) || (data.invoiceNumber is string && data.invoiceNumber.size() <= 60)) &&
+        (!('recipientName' in data) || (data.recipientName is string && data.recipientName.size() <= 120)) &&
+        (!('checklistItems' in data) || (data.checklistItems is list && data.checklistItems.size() <= 60 && (data.checklistItems.size() == 0 || data.checklistItems[0] is map))) &&
+        (!('imageBase64' in data) || (data.imageBase64 is string && data.imageBase64.size() <= 280000));
+    }
+
+    // --- 1. Hashed Pairing Lookup (No listing, no PII) ---
+    match /pairingCodes/{pairingKey} {
+      allow list: if false;
+      allow get: if isSignedIn() && isValidId(pairingKey);
+      allow create: if isSignedIn() &&
+        isValidId(pairingKey) &&
+        isValidPairingCode(incoming()) &&
+        incoming().adminUid == request.auth.uid &&
+        incoming().keys().hasAll(['adminUid', 'workspaceName', 'lanSecret', 'pinVersion', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['adminUid', 'workspaceName', 'lanSecret', 'pinVersion', 'createdAt', 'updatedAt']);
+      allow update: if isSignedIn() &&
+        isValidId(pairingKey) &&
+        isValidPairingCode(incoming()) &&
+        existing().adminUid == request.auth.uid &&
+        incoming().adminUid == existing().adminUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['workspaceName', 'lanSecret', 'pinVersion', 'updatedAt']);
+      allow delete: if isSignedIn() && isValidId(pairingKey) && existing().adminUid == request.auth.uid;
+    }
+
+    // --- 2. Admin Workspace Root ---
+    match /workspaces/{adminUid} {
+      allow list: if false;
+      allow get: if isSignedIn() && isValidId(adminUid) && request.auth.uid == adminUid;
+      allow create: if isSignedIn() &&
+        isValidId(adminUid) &&
+        request.auth.uid == adminUid &&
+        isValidWorkspace(incoming()) &&
+        incoming().adminUid == adminUid &&
+        incoming().keys().hasAll(['adminUid', 'adminEmail', 'workspaceName', 'pinHash', 'pinSalt', 'pairingKey', 'lanSecret', 'pinVersion', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['adminUid', 'adminEmail', 'workspaceName', 'pinHash', 'pinSalt', 'pairingKey', 'lanSecret', 'pinVersion', 'createdAt', 'updatedAt']);
+      allow update: if isSignedIn() &&
+        isValidId(adminUid) &&
+        request.auth.uid == adminUid &&
+        isValidWorkspace(incoming()) &&
+        incoming().adminUid == existing().adminUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['workspaceName', 'pinHash', 'pinSalt', 'pairingKey', 'lanSecret', 'pinVersion', 'updatedAt']);
+      allow delete: if isSignedIn() && isValidId(adminUid) && request.auth.uid == adminUid;
+
+      // --- 3. Master Commodity Catalog, Stock Meta/Overrides & App Update Config ---
+      match /config/{configId} {
+        allow list: if false;
+        allow get: if isSignedIn() &&
+          (
+            ((configId == 'catalog' || configId == 'stockMeta' || configId == 'appUpdate') &&
+              (request.auth.uid == adminUid || isActiveEmployee(adminUid))) ||
+            (configId == 'stockOverrides' && request.auth.uid == adminUid)
+          );
+        allow create: if isSignedIn() &&
+          request.auth.uid == adminUid &&
+          incoming().adminUid == adminUid &&
+          (
+            (configId == 'catalog' &&
+              isValidCatalog(incoming()) &&
+              incoming().keys().hasAll(['adminUid', 'commodities', 'updatedAt']) &&
+              incoming().keys().hasOnly(['adminUid', 'commodities', 'updatedAt'])) ||
+            (configId == 'stockMeta' &&
+              isValidStockMeta(incoming()) &&
+              incoming().keys().hasAll(['adminUid', 'allowedCategories', 'totalItems', 'lastStockUpdatedAt', 'updatedAt']) &&
+              incoming().keys().hasOnly(['adminUid', 'allowedCategories', 'totalItems', 'lastStockUpdatedAt', 'updatedAt'])) ||
+            (configId == 'stockOverrides' &&
+              isValidStockOverrides(incoming()) &&
+              incoming().keys().hasAll(['adminUid', 'overridesByItemKey', 'overridesByName', 'updatedAt']) &&
+              incoming().keys().hasOnly(['adminUid', 'overridesByItemKey', 'overridesByName', 'updatedAt'])) ||
+            (configId == 'appUpdate' &&
+              isValidAppUpdate(incoming()) &&
+              incoming().keys().hasAll(['adminUid', 'targetVersionCode', 'targetVersionName', 'testingTrack', 'playStoreUrl', 'pushId', 'pushedAt', 'updatedAt']) &&
+              incoming().keys().hasOnly(['adminUid', 'targetVersionCode', 'targetVersionName', 'testingTrack', 'playStoreUrl', 'releaseNotes', 'pushId', 'pushedAt', 'updatedAt']))
+          );
+        allow update: if isSignedIn() &&
+          request.auth.uid == adminUid &&
+          incoming().adminUid == existing().adminUid &&
+          (
+            (configId == 'catalog' &&
+              isValidCatalog(incoming()) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['commodities', 'updatedAt'])) ||
+            (configId == 'stockMeta' &&
+              isValidStockMeta(incoming()) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['allowedCategories', 'totalItems', 'lastStockUpdatedAt', 'updatedAt'])) ||
+            (configId == 'stockOverrides' &&
+              isValidStockOverrides(incoming()) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['overridesByItemKey', 'overridesByName', 'updatedAt'])) ||
+            (configId == 'appUpdate' &&
+              isValidAppUpdate(incoming()) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['targetVersionCode', 'targetVersionName', 'testingTrack', 'playStoreUrl', 'releaseNotes', 'pushId', 'pushedAt', 'updatedAt']))
+          );
+        allow delete: if isSignedIn() &&
+          (configId == 'catalog' || configId == 'stockMeta' || configId == 'stockOverrides' || configId == 'appUpdate') &&
+          request.auth.uid == adminUid;
+      }
+
+      // --- 3b. Stock Book Admin-Only Private Buckets (Includes Confidential Purchase Cost) ---
+      match /stockPrivate/{categoryId} {
+        allow get: if isSignedIn() && isValidId(categoryId) && request.auth.uid == adminUid;
+        allow list: if isSignedIn() && request.auth.uid == adminUid;
+        allow create: if isSignedIn() &&
+          isValidId(categoryId) &&
+          request.auth.uid == adminUid &&
+          isValidStockBucket(incoming(), categoryId) &&
+          incoming().adminUid == adminUid &&
+          incoming().keys().hasAll(['adminUid', 'categoryId', 'items', 'updatedAt']) &&
+          incoming().keys().hasOnly(['adminUid', 'categoryId', 'items', 'updatedAt']);
+        allow update: if isSignedIn() &&
+          isValidId(categoryId) &&
+          request.auth.uid == adminUid &&
+          isValidStockBucket(incoming(), categoryId) &&
+          incoming().adminUid == existing().adminUid &&
+          incoming().categoryId == existing().categoryId &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['items', 'updatedAt']);
+        allow delete: if isSignedIn() && isValidId(categoryId) && request.auth.uid == adminUid;
+      }
+
+      // --- 3c. Stock Book Employee-Safe Public Buckets (No Cost Price, Revocable Per Category) ---
+      match /stockPublic/{categoryId} {
+        allow get: if isSignedIn() &&
+          isValidId(categoryId) &&
+          (
+            request.auth.uid == adminUid ||
+            (isActiveEmployee(adminUid) && isCategoryAllowedForEmployee(adminUid, categoryId))
+          );
+        allow list: if isSignedIn() && request.auth.uid == adminUid;
+        allow create: if isSignedIn() &&
+          isValidId(categoryId) &&
+          request.auth.uid == adminUid &&
+          isValidStockBucket(incoming(), categoryId) &&
+          incoming().adminUid == adminUid &&
+          incoming().keys().hasAll(['adminUid', 'categoryId', 'items', 'updatedAt']) &&
+          incoming().keys().hasOnly(['adminUid', 'categoryId', 'items', 'updatedAt']);
+        allow update: if isSignedIn() &&
+          isValidId(categoryId) &&
+          request.auth.uid == adminUid &&
+          isValidStockBucket(incoming(), categoryId) &&
+          incoming().adminUid == existing().adminUid &&
+          incoming().categoryId == existing().categoryId &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['items', 'updatedAt']);
+        allow delete: if isSignedIn() && isValidId(categoryId) && request.auth.uid == adminUid;
+      }
+
+      // --- 4. Paired Employee Devices ---
+      match /devices/{employeeUid} {
+        allow get: if isSignedIn() &&
+          isValidId(employeeUid) &&
+          (request.auth.uid == adminUid || request.auth.uid == employeeUid);
+        allow list: if isSignedIn() && request.auth.uid == adminUid;
+        allow create: if isSignedIn() &&
+          isValidId(employeeUid) &&
+          request.auth.uid == employeeUid &&
+          isValidDevice(incoming()) &&
+          incoming().adminUid == adminUid &&
+          incoming().employeeUid == employeeUid &&
+          incoming().status == 'active' &&
+          incoming().keys().hasAll(['adminUid', 'employeeUid', 'employeeEmail', 'deviceLabel', 'pairingKey', 'status', 'pinVersion', 'pairedAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['adminUid', 'employeeUid', 'employeeEmail', 'deviceLabel', 'pairingKey', 'status', 'pinVersion', 'lastSeenIp', 'lastSeenPort', 'appVersionCode', 'appVersionName', 'pairedAt', 'updatedAt']) &&
+          hasValidPairingKey(incoming().pairingKey, adminUid);
+        allow update: if isSignedIn() &&
+          isValidId(employeeUid) &&
+          isValidDevice(incoming()) &&
+          incoming().adminUid == existing().adminUid &&
+          incoming().employeeUid == existing().employeeUid &&
+          incoming().pairedAt == existing().pairedAt &&
+          (
+            (request.auth.uid == adminUid &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'deviceLabel', 'updatedAt'])) ||
+            (request.auth.uid == employeeUid &&
+              existing().status == 'active' &&
+              incoming().status == 'active' &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['deviceLabel', 'lastSeenIp', 'lastSeenPort', 'appVersionCode', 'appVersionName', 'updatedAt'])) ||
+            (request.auth.uid == employeeUid &&
+              incoming().status == 'active' &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['deviceLabel', 'pairingKey', 'pinVersion', 'status', 'lastSeenIp', 'lastSeenPort', 'appVersionCode', 'appVersionName', 'updatedAt']) &&
+              hasValidPairingKey(incoming().pairingKey, adminUid))
+          );
+        allow delete: if isSignedIn() &&
+          isValidId(employeeUid) &&
+          (request.auth.uid == adminUid || request.auth.uid == employeeUid);
+      }
+
+      // --- 5. Pending Weighing Queue (Real-time Karyawan -> Admin) ---
+      match /pendingTickets/{ticketId} {
+        allow get: if isSignedIn() &&
+          isValidId(ticketId) &&
+          (request.auth.uid == adminUid || existing().employeeUid == request.auth.uid);
+        allow list: if isSignedIn() &&
+          (request.auth.uid == adminUid || resource.data.employeeUid == request.auth.uid);
+        allow create: if isSignedIn() &&
+          isValidId(ticketId) &&
+          isValidPendingTicket(incoming()) &&
+          incoming().adminUid == adminUid &&
+          incoming().employeeUid == request.auth.uid &&
+          incoming().status == 'PENDING' &&
+          incoming().keys().hasAll(['adminUid', 'employeeUid', 'employeeName', 'depositorName', 'commodityId', 'commodityName', 'sackThresholdKg', 'autoSackTareKg', 'mode', 'weights', 'totalBrutoKg', 'totalSacks', 'status', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['adminUid', 'employeeUid', 'employeeName', 'depositorName', 'commodityId', 'commodityName', 'sackThresholdKg', 'autoSackTareKg', 'mode', 'weights', 'totalBrutoKg', 'totalSacks', 'status', 'createdAt', 'updatedAt']) &&
+          (request.auth.uid == adminUid || isActiveEmployee(adminUid));
+        allow update: if isSignedIn() &&
+          isValidId(ticketId) &&
+          isValidPendingTicket(incoming()) &&
+          incoming().adminUid == existing().adminUid &&
+          incoming().employeeUid == existing().employeeUid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['depositorName', 'commodityId', 'commodityName', 'sackThresholdKg', 'autoSackTareKg', 'mode', 'weights', 'totalBrutoKg', 'totalSacks', 'updatedAt']) &&
+          (request.auth.uid == adminUid || (existing().employeeUid == request.auth.uid && isActiveEmployee(adminUid)));
+        allow delete: if isSignedIn() &&
+          isValidId(ticketId) &&
+          (request.auth.uid == adminUid || (existing().employeeUid == request.auth.uid && isActiveEmployee(adminUid)));
+      }
+
+      // --- 6. Approved Big History Cloud Mirror (Strictly Admin Only) ---
+      match /approvedTickets/{ticketId} {
+        allow get: if isSignedIn() && isValidId(ticketId) && request.auth.uid == adminUid;
+        allow list: if isSignedIn() && request.auth.uid == adminUid;
+        allow create: if isSignedIn() &&
+          isValidId(ticketId) &&
+          request.auth.uid == adminUid &&
+          isValidApprovedTicket(incoming()) &&
+          incoming().adminUid == adminUid &&
+          incoming().keys().hasAll(['adminUid', 'depositorName', 'commodityId', 'commodityName', 'sackThresholdKg', 'mode', 'weights', 'totalBrutoKg', 'totalSacks', 'sackTareKg', 'moistureDeductionKg', 'impurityDeductionKg', 'nettoKg', 'weigherName', 'approvedAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['adminUid', 'depositorName', 'commodityId', 'commodityName', 'sackThresholdKg', 'mode', 'weights', 'totalBrutoKg', 'totalSacks', 'sackTareKg', 'moistureDeductionKg', 'impurityDeductionKg', 'nettoKg', 'adminNote', 'weigherName', 'approvedAt', 'updatedAt']);
+        allow update: if isSignedIn() &&
+          isValidId(ticketId) &&
+          request.auth.uid == adminUid &&
+          isValidApprovedTicket(incoming()) &&
+          incoming().adminUid == existing().adminUid &&
+          incoming().approvedAt == existing().approvedAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['adminNote', 'updatedAt']);
+        allow delete: if isSignedIn() && isValidId(ticketId) && request.auth.uid == adminUid;
+      }
+
+      // --- 7. Full-Screen Interrupt Alerts & Read Receipts ---
+      match /alerts/{alertId} {
+        allow get: if isSignedIn() &&
+          isValidId(alertId) &&
+          (request.auth.uid == adminUid || existing().targetEmployeeUid == request.auth.uid);
+        allow list: if isSignedIn() &&
+          (request.auth.uid == adminUid || resource.data.targetEmployeeUid == request.auth.uid);
+        allow create: if isSignedIn() &&
+          isValidId(alertId) &&
+          request.auth.uid == adminUid &&
+          isValidAlert(incoming()) &&
+          incoming().adminUid == adminUid &&
+          incoming().status == 'unread' &&
+          incoming().keys().hasAll(['adminUid', 'targetEmployeeUid', 'targetDeviceLabel', 'message', 'senderName', 'deliveryChannel', 'status', 'sentAt']) &&
+          incoming().keys().hasOnly(['adminUid', 'targetEmployeeUid', 'targetDeviceLabel', 'message', 'senderName', 'deliveryChannel', 'status', 'sentAt', 'alertType', 'invoiceNumber', 'recipientName', 'checklistItems', 'imageBase64']);
+        allow update: if isSignedIn() &&
+          isValidId(alertId) &&
+          isValidAlert(incoming()) &&
+          incoming().adminUid == existing().adminUid &&
+          incoming().targetEmployeeUid == existing().targetEmployeeUid &&
+          incoming().sentAt == existing().sentAt &&
+          (
+            (request.auth.uid == adminUid &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'deliveryChannel', 'acknowledgedAt'])) ||
+            (existing().targetEmployeeUid == request.auth.uid &&
+              existing().status == 'unread' &&
+              incoming().status == 'read' &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'acknowledgedAt', 'checklistItems']) &&
+              isActiveEmployee(adminUid)) ||
+            (existing().targetEmployeeUid == request.auth.uid &&
+              existing().status == 'read' &&
+              incoming().status == 'read' &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['checklistItems']) &&
+              isActiveEmployee(adminUid))
+          );
+        allow delete: if isSignedIn() && isValidId(alertId) && request.auth.uid == adminUid;
+      }
+    }
+  }
+}

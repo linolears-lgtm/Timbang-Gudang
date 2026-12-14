@@ -1,0 +1,6 @@
+{
+  "name": "Timbang Gudang",
+  "description": "Aplikasi pencatatan timbangan hasil bumi khusus gudang untuk Admin dan Karyawan dengan sinkronisasi real-time, input suara beruntun, backup Google Drive & Sheets, serta peringatan layar LAN.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

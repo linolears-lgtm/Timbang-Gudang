@@ -1,0 +1,249 @@
+{
+  "entities": {
+    "Workspace": {
+      "title": "Workspace",
+      "description": "Admin warehouse workspace configuration and salted PIN hash.",
+      "type": "object",
+      "properties": {
+        "adminUid": { "type": "string" },
+        "adminEmail": { "type": "string" },
+        "workspaceName": { "type": "string" },
+        "pinHash": { "type": "string" },
+        "pinSalt": { "type": "string" },
+        "pairingKey": { "type": "string" },
+        "lanSecret": { "type": "string" },
+        "pinVersion": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp written via FieldValue.serverTimestamp()" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp written via FieldValue.serverTimestamp()" }
+      },
+      "required": ["adminUid", "adminEmail", "workspaceName", "pinHash", "pinSalt", "pairingKey", "lanSecret", "pinVersion", "createdAt", "updatedAt"]
+    },
+    "PairingCode": {
+      "title": "PairingCode",
+      "description": "Hashed lookup document keyed by sha256(adminEmailLower:pin) without storing PII or raw PIN.",
+      "type": "object",
+      "properties": {
+        "adminUid": { "type": "string" },
+        "workspaceName": { "type": "string" },
+        "lanSecret": { "type": "string" },
+        "pinVersion": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["adminUid", "workspaceName", "lanSecret", "pinVersion", "createdAt", "updatedAt"]
+    },
+    "CommodityCatalog": {
+      "title": "CommodityCatalog",
+      "description": "Single-document master list of commodities with Admin-editable sackThresholdKg and autoSackTareKg.",
+      "type": "object",
+      "properties": {
+        "adminUid": { "type": "string" },
+        "commodities": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["adminUid", "commodities", "updatedAt"]
+    },
+    "PairedDevice": {
+      "title": "PairedDevice",
+      "description": "Employee device registered in an Admin workspace.",
+      "type": "object",
+      "properties": {
+        "adminUid": { "type": "string" },
+        "employeeUid": { "type": "string" },
+        "employeeEmail": { "type": "string" },
+        "deviceLabel": { "type": "string" },
+        "pairingKey": { "type": "string" },
+        "status": { "type": "string", "enum": ["active", "revoked"] },
+        "pinVersion": { "type": "integer" },
+        "lastSeenIp": { "type": "string" },
+        "lastSeenPort": { "type": "integer" },
+        "appVersionCode": { "type": "integer" },
+        "appVersionName": { "type": "string" },
+        "pairedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["adminUid", "employeeUid", "employeeEmail", "deviceLabel", "pairingKey", "status", "pinVersion", "pairedAt", "updatedAt"]
+    },
+    "PendingTicket": {
+      "title": "PendingTicket",
+      "description": "Unapproved weighing ticket submitted by an employee (Nota 30 or Nota 300). Deleted upon Admin approval.",
+      "type": "object",
+      "properties": {
+        "adminUid": { "type": "string" },
+        "employeeUid": { "type": "string" },
+        "employeeName": { "type": "string" },
+        "depositorName": { "type": "string" },
+        "commodityId": { "type": "string" },
+        "commodityName": { "type": "string" },
+        "sackThresholdKg": { "type": "number" },
+        "autoSackTareKg": { "type": "number" },
+        "mode": { "type": "string", "enum": ["NOTA_30", "NOTA_300"] },
+        "weights": { "type": "array" },
+        "totalBrutoKg": { "type": "number" },
+        "totalSacks": { "type": "integer" },
+        "status": { "type": "string", "enum": ["PENDING"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["adminUid", "employeeUid", "employeeName", "depositorName", "commodityId", "commodityName", "sackThresholdKg", "autoSackTareKg", "mode", "weights", "totalBrutoKg", "totalSacks", "status", "createdAt", "updatedAt"]
+    },
+    "ApprovedTicket": {
+      "title": "ApprovedTicket",
+      "description": "Admin-only approved weighing record with decimal kg deductions and netto weight (no prices).",
+      "type": "object",
+      "properties": {
+        "adminUid": { "type": "string" },
+        "depositorName": { "type": "string" },
+        "commodityId": { "type": "string" },
+        "commodityName": { "type": "string" },
+        "sackThresholdKg": { "type": "number" },
+        "mode": { "type": "string", "enum": ["NOTA_30", "NOTA_300"] },
+        "weights": { "type": "array" },
+        "totalBrutoKg": { "type": "number" },
+        "totalSacks": { "type": "integer" },
+        "sackTareKg": { "type": "number" },
+        "moistureDeductionKg": { "type": "number" },
+        "impurityDeductionKg": { "type": "number" },
+        "nettoKg": { "type": "number" },
+        "adminNote": { "type": "string" },
+        "weigherName": { "type": "string" },
+        "approvedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["adminUid", "depositorName", "commodityId", "commodityName", "sackThresholdKg", "mode", "weights", "totalBrutoKg", "totalSacks", "sackTareKg", "moistureDeductionKg", "impurityDeductionKg", "nettoKg", "weigherName", "approvedAt", "updatedAt"]
+    },
+    "LanAlert": {
+      "title": "LanAlert",
+      "description": "Full-screen interrupt alert sent from Admin to an Employee device with read receipt.",
+      "type": "object",
+      "properties": {
+        "adminUid": { "type": "string" },
+        "targetEmployeeUid": { "type": "string" },
+        "targetDeviceLabel": { "type": "string" },
+        "message": { "type": "string" },
+        "senderName": { "type": "string" },
+        "deliveryChannel": { "type": "string", "enum": ["LAN", "FIRESTORE"] },
+        "status": { "type": "string", "enum": ["unread", "read"] },
+        "sentAt": { "type": "string", "format": "date-time" },
+        "acknowledgedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["adminUid", "targetEmployeeUid", "targetDeviceLabel", "message", "senderName", "deliveryChannel", "status", "sentAt"]
+    },
+    "StockMeta": {
+      "title": "StockMeta",
+      "description": "Stock book metadata holding Admin-controlled employee category permissions and last stock update timestamp.",
+      "type": "object",
+      "properties": {
+        "adminUid": { "type": "string" },
+        "allowedCategories": { "type": "array" },
+        "totalItems": { "type": "integer" },
+        "lastStockUpdatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp written via FieldValue.serverTimestamp()" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp written via FieldValue.serverTimestamp()" }
+      },
+      "required": ["adminUid", "allowedCategories", "totalItems", "lastStockUpdatedAt", "updatedAt"]
+    },
+    "StockPrivateBucket": {
+      "title": "StockPrivateBucket",
+      "description": "Admin-only stock category bucket containing full stock items including confidential purchase cost (ratePerUnit).",
+      "type": "object",
+      "properties": {
+        "adminUid": { "type": "string" },
+        "categoryId": { "type": "string" },
+        "items": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["adminUid", "categoryId", "items", "updatedAt"]
+    },
+    "StockPublicBucket": {
+      "title": "StockPublicBucket",
+      "description": "Employee-safe read-only stock category bucket containing stock status, UOM, and sale price only (no purchase cost).",
+      "type": "object",
+      "properties": {
+        "adminUid": { "type": "string" },
+        "categoryId": { "type": "string" },
+        "items": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["adminUid", "categoryId", "items", "updatedAt"]
+    },
+    "StockOverrides": {
+      "title": "StockOverrides",
+      "description": "Admin-only remembered manual stock category overrides persisted across CSV imports.",
+      "type": "object",
+      "properties": {
+        "adminUid": { "type": "string" },
+        "overridesByItemKey": { "type": "object" },
+        "overridesByName": { "type": "object" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["adminUid", "overridesByItemKey", "overridesByName", "updatedAt"]
+    },
+    "AppUpdateConfig": {
+      "title": "AppUpdateConfig",
+      "description": "Admin-pushed Play Store app update configuration following the active testing track.",
+      "type": "object",
+      "properties": {
+        "adminUid": { "type": "string" },
+        "targetVersionCode": { "type": "integer" },
+        "targetVersionName": { "type": "string" },
+        "testingTrack": { "type": "string", "enum": ["INTERNAL_TESTING", "CLOSED_TESTING", "OPEN_TESTING", "PRODUCTION"] },
+        "playStoreUrl": { "type": "string" },
+        "releaseNotes": { "type": "string" },
+        "pushId": { "type": "string" },
+        "pushedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["adminUid", "targetVersionCode", "targetVersionName", "testingTrack", "playStoreUrl", "pushId", "pushedAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/workspaces/{adminUid}": {
+      "schema": { "$ref": "#/entities/Workspace" },
+      "description": "Admin workspace metadata and PIN hash."
+    },
+    "/pairingCodes/{pairingKey}": {
+      "schema": { "$ref": "#/entities/PairingCode" },
+      "description": "Hashed pairing lookup document keyed by sha256(adminEmail:pin)."
+    },
+    "/workspaces/{adminUid}/config/{configId}": {
+      "schema": { "$ref": "#/entities/CommodityCatalog" },
+      "description": "Single-document master commodity catalog (config/catalog)."
+    },
+    "/workspaces/{adminUid}/devices/{employeeUid}": {
+      "schema": { "$ref": "#/entities/PairedDevice" },
+      "description": "Paired employee devices for the workspace."
+    },
+    "/workspaces/{adminUid}/pendingTickets/{ticketId}": {
+      "schema": { "$ref": "#/entities/PendingTicket" },
+      "description": "Real-time pending weighing queue from employees."
+    },
+    "/workspaces/{adminUid}/approvedTickets/{ticketId}": {
+      "schema": { "$ref": "#/entities/ApprovedTicket" },
+      "description": "Admin-only cloud mirror of approved weighing tickets."
+    },
+    "/workspaces/{adminUid}/alerts/{alertId}": {
+      "schema": { "$ref": "#/entities/LanAlert" },
+      "description": "Full-screen employee interrupt alerts and read acknowledgments."
+    },
+    "/workspaces/{adminUid}/config/stockMeta": {
+      "schema": { "$ref": "#/entities/StockMeta" },
+      "description": "Stock book metadata including employee category permissions and last update timestamp."
+    },
+    "/workspaces/{adminUid}/config/stockOverrides": {
+      "schema": { "$ref": "#/entities/StockOverrides" },
+      "description": "Admin-only manual stock category overrides persisted across CSV imports."
+    },
+    "/workspaces/{adminUid}/config/appUpdate": {
+      "schema": { "$ref": "#/entities/AppUpdateConfig" },
+      "description": "Admin-pushed Play Store app update prompt configuration for employees."
+    },
+    "/workspaces/{adminUid}/stockPrivate/{categoryId}": {
+      "schema": { "$ref": "#/entities/StockPrivateBucket" },
+      "description": "Strictly Admin-only category stock buckets including confidential cost price."
+    },
+    "/workspaces/{adminUid}/stockPublic/{categoryId}": {
+      "schema": { "$ref": "#/entities/StockPublicBucket" },
+      "description": "Employee-accessible category stock buckets gated by stockMeta.allowedCategories (no cost price)."
+    }
+  }
+}

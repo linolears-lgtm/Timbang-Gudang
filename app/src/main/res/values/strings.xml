@@ -1,0 +1,15 @@
+<resources>
+    <string name="app_name">Timbang Gudang</string>
+    <string name="role_select_subtitle">Pencatatan Timbangan Hasil Bumi • Cepat, Akurat &amp; Tanpa Pembukuan</string>
+    <string name="role_admin_title">Masuk sebagai ADMIN</string>
+    <string name="role_admin_desc">Kelola antrean timbangan, potongan, master barang, riwayat besar, backup Drive/Sheets &amp; panggil LAN.</string>
+    <string name="role_employee_title">Masuk sebagai KARYAWAN</string>
+    <string name="role_employee_desc">Antarmuka fokus &amp; ringan khusus menimbang Nota 30 / Nota 300 dan kirim langsung ke Admin.</string>
+    <string name="sign_in_with_google">Masuk dengan Google</string>
+    <string name="alert_channel_name">Peringatan Layar Admin</string>
+    <string name="alert_channel_desc">Notifikasi prioritas tinggi saat Admin memanggil perangkat Karyawan di gudang.</string>
+    <string name="fcm_channel_name">Panggilan Darurat &amp; Order Gudang</string>
+    <string name="fcm_channel_desc">Peringatan layar penuh dan alarm untuk karyawan gudang yang menembus Doze Mode &amp; DND.</string>
+    <string name="notif_opt_title">Optimasi Notifikasi &amp; Anti-Kill</string>
+    <string name="notif_opt_subtitle">Pastikan panggilan &amp; order nota selalu berbunyi meski HP terkunci lama atau mode Jangan Ganggu aktif.</string>
+</resources>

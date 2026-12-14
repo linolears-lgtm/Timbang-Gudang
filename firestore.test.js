@@ -1,0 +1,505 @@
+const {
+  initializeTestEnvironment,
+  assertFails,
+  assertSucceeds,
+} = require("@firebase/rules-unit-testing");
+const { test, before, after, beforeEach } = require("node:test");
+const fs = require("node:fs");
+
+let testEnv;
+const PROJECT_ID = process.env.GCP_PROJECT || "demo-no-project";
+const ADMIN_UID = "admin_001";
+const EMP_UID = "emp_001";
+const OTHER_UID = "stranger_999";
+const PAIRING_KEY = "a1b2c3d4e5f60718293a4b5c6d7e8f901234567890abcdef1234567890abcdef";
+const LAN_SECRET = "0123456789abcdef0123456789abcdef";
+
+const [emulatorHost, emulatorPortStr] = (process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085").split(":");
+const emulatorPort = parseInt(emulatorPortStr, 10);
+
+before(async () => {
+  const rules = fs.readFileSync("./firestore.rules", "utf8");
+  testEnv = await initializeTestEnvironment({
+    projectId: PROJECT_ID,
+    firestore: {
+      rules,
+      host: emulatorHost,
+      port: emulatorPort,
+    },
+  });
+});
+
+after(async () => {
+  if (testEnv) await testEnv.cleanup();
+});
+
+beforeEach(async () => {
+  if (testEnv) await testEnv.clearFirestore();
+});
+
+async function seedWorkspaceAndActiveEmployee() {
+  const now = new Date(Date.now() - 2000);
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("workspaces").doc(ADMIN_UID).set({
+      adminUid: ADMIN_UID,
+      adminEmail: "admin@gudang.id",
+      workspaceName: "Gudang Utama",
+      pinHash: "f".repeat(64),
+      pinSalt: "1234567890abcdef",
+      pairingKey: PAIRING_KEY,
+      lanSecret: LAN_SECRET,
+      pinVersion: 1,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.collection("pairingCodes").doc(PAIRING_KEY).set({
+      adminUid: ADMIN_UID,
+      workspaceName: "Gudang Utama",
+      lanSecret: LAN_SECRET,
+      pinVersion: 1,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.collection("workspaces").doc(ADMIN_UID).collection("config").doc("catalog").set({
+      adminUid: ADMIN_UID,
+      commodities: [{ id: "cengkeh", name: "Cengkeh", sackThresholdKg: 80.0, autoSackTareKg: 1.0, sortOrder: 0 }],
+      updatedAt: now,
+    });
+    await db.collection("workspaces").doc(ADMIN_UID).collection("devices").doc(EMP_UID).set({
+      adminUid: ADMIN_UID,
+      employeeUid: EMP_UID,
+      employeeEmail: "karyawan@gudang.id",
+      deviceLabel: "HP Timbang 1",
+      pairingKey: PAIRING_KEY,
+      status: "active",
+      pinVersion: 1,
+      pairedAt: now,
+      updatedAt: now,
+    });
+  });
+}
+
+test("Unauthenticated users are denied everywhere", async () => {
+  await seedWorkspaceAndActiveEmployee();
+  const unauth = testEnv.unauthenticatedContext().firestore();
+  await assertFails(unauth.collection("workspaces").doc(ADMIN_UID).get());
+  await assertFails(unauth.collection("pairingCodes").doc(PAIRING_KEY).get());
+  await assertFails(unauth.collection("workspaces").doc(ADMIN_UID).collection("pendingTickets").get());
+});
+
+test("Pairing codes cannot be listed, only fetched by exact hash; valid employee can pair", async () => {
+  await seedWorkspaceAndActiveEmployee();
+  const now = new Date(Date.now() - 1000);
+  const strangerDb = testEnv.authenticatedContext(OTHER_UID).firestore();
+
+  // Cannot list pairingCodes
+  await assertFails(strangerDb.collection("pairingCodes").get());
+
+  // Knowing exact pairingKey allows single get & device creation
+  await assertSucceeds(strangerDb.collection("pairingCodes").doc(PAIRING_KEY).get());
+  await assertSucceeds(
+    strangerDb.collection("workspaces").doc(ADMIN_UID).collection("devices").doc(OTHER_UID).set({
+      adminUid: ADMIN_UID,
+      employeeUid: OTHER_UID,
+      employeeEmail: "emp2@gudang.id",
+      deviceLabel: "HP Timbang 2",
+      pairingKey: PAIRING_KEY,
+      status: "active",
+      pinVersion: 1,
+      pairedAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Wrong pairingKey fails device creation
+  await assertFails(
+    strangerDb.collection("workspaces").doc(ADMIN_UID).collection("devices").doc(OTHER_UID).set({
+      adminUid: ADMIN_UID,
+      employeeUid: OTHER_UID,
+      employeeEmail: "emp2@gudang.id",
+      deviceLabel: "HP Palsu",
+      pairingKey: "0".repeat(64),
+      status: "active",
+      pinVersion: 1,
+      pairedAt: now,
+      updatedAt: now,
+    })
+  );
+});
+
+test("Catalog is readable by Admin & active Employee, writable only by Admin, blocked for Stranger/Revoked", async () => {
+  await seedWorkspaceAndActiveEmployee();
+  const now = new Date(Date.now() - 1000);
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+  const empDb = testEnv.authenticatedContext(EMP_UID).firestore();
+  const strangerDb = testEnv.authenticatedContext(OTHER_UID).firestore();
+
+  await assertSucceeds(adminDb.collection("workspaces").doc(ADMIN_UID).collection("config").doc("catalog").get());
+  await assertSucceeds(empDb.collection("workspaces").doc(ADMIN_UID).collection("config").doc("catalog").get());
+  await assertFails(strangerDb.collection("workspaces").doc(ADMIN_UID).collection("config").doc("catalog").get());
+
+  // Employee cannot modify catalog
+  await assertFails(
+    empDb.collection("workspaces").doc(ADMIN_UID).collection("config").doc("catalog").update({
+      commodities: [],
+      updatedAt: now,
+    })
+  );
+
+  // Admin can update sackThresholdKg in catalog
+  await assertSucceeds(
+    adminDb.collection("workspaces").doc(ADMIN_UID).collection("config").doc("catalog").update({
+      commodities: [{ id: "cengkeh", name: "Cengkeh", sackThresholdKg: 75.0, autoSackTareKg: 1.2, sortOrder: 0 }],
+      updatedAt: now,
+    })
+  );
+
+  // Admin revokes employee -> employee immediately loses catalog read
+  await assertSucceeds(
+    adminDb.collection("workspaces").doc(ADMIN_UID).collection("devices").doc(EMP_UID).update({
+      status: "revoked",
+      updatedAt: now,
+    })
+  );
+  await assertFails(empDb.collection("workspaces").doc(ADMIN_UID).collection("config").doc("catalog").get());
+});
+
+test("Pending tickets lifecycle: employee create/edit/query own; admin list/approve/delete; stranger denied", async () => {
+  await seedWorkspaceAndActiveEmployee();
+  const created = new Date(Date.now() - 2000);
+  const updated = new Date(Date.now() - 1000);
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+  const empDb = testEnv.authenticatedContext(EMP_UID).firestore();
+  const strangerDb = testEnv.authenticatedContext(OTHER_UID).firestore();
+
+  const pendingPayload = {
+    adminUid: ADMIN_UID,
+    employeeUid: EMP_UID,
+    employeeName: "HP Timbang 1",
+    depositorName: "Pak Budi",
+    commodityId: "cengkeh",
+    commodityName: "Cengkeh",
+    sackThresholdKg: 80.0,
+    autoSackTareKg: 1.0,
+    mode: "NOTA_30",
+    weights: [50.5, 82.0],
+    totalBrutoKg: 132.5,
+    totalSacks: 3,
+    status: "PENDING",
+    createdAt: created,
+    updatedAt: created,
+  };
+
+  await assertSucceeds(
+    empDb.collection("workspaces").doc(ADMIN_UID).collection("pendingTickets").doc("t1").set(pendingPayload)
+  );
+
+  // Shadow field injection rejected
+  await assertFails(
+    empDb.collection("workspaces").doc(ADMIN_UID).collection("pendingTickets").doc("t2").set({
+      ...pendingPayload,
+      id: "t2",
+    })
+  );
+
+  // Employee filtered query succeeds; unfiltered query fails
+  await assertSucceeds(
+    empDb.collection("workspaces").doc(ADMIN_UID).collection("pendingTickets").where("employeeUid", "==", EMP_UID).get()
+  );
+  await assertFails(
+    empDb.collection("workspaces").doc(ADMIN_UID).collection("pendingTickets").get()
+  );
+
+  // Employee can update their own pending ticket
+  await assertSucceeds(
+    empDb.collection("workspaces").doc(ADMIN_UID).collection("pendingTickets").doc("t1").update({
+      depositorName: "Pak Budi Baru",
+      updatedAt: updated,
+    })
+  );
+
+  // Stranger cannot read or delete
+  await assertFails(strangerDb.collection("workspaces").doc(ADMIN_UID).collection("pendingTickets").doc("t1").get());
+
+  // Admin can list all pending tickets and delete on approve
+  await assertSucceeds(adminDb.collection("workspaces").doc(ADMIN_UID).collection("pendingTickets").get());
+  await assertSucceeds(adminDb.collection("workspaces").doc(ADMIN_UID).collection("pendingTickets").doc("t1").delete());
+});
+
+test("Approved tickets are strictly Admin-only (zero Employee read/write)", async () => {
+  await seedWorkspaceAndActiveEmployee();
+  const now = new Date(Date.now() - 1000);
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+  const empDb = testEnv.authenticatedContext(EMP_UID).firestore();
+
+  const approvedPayload = {
+    adminUid: ADMIN_UID,
+    depositorName: "Pak Budi",
+    commodityId: "cengkeh",
+    commodityName: "Cengkeh",
+    sackThresholdKg: 80.0,
+    mode: "NOTA_30",
+    weights: [50.5, 82.0],
+    totalBrutoKg: 132.5,
+    totalSacks: 3,
+    sackTareKg: 3.0,
+    moistureDeductionKg: 1.5,
+    impurityDeductionKg: 0.0,
+    nettoKg: 128.0,
+    adminNote: "Kering baik",
+    weigherName: "HP Timbang 1",
+    approvedAt: now,
+    updatedAt: now,
+  };
+
+  await assertSucceeds(
+    adminDb.collection("workspaces").doc(ADMIN_UID).collection("approvedTickets").doc("app_1").set(approvedPayload)
+  );
+  await assertSucceeds(adminDb.collection("workspaces").doc(ADMIN_UID).collection("approvedTickets").get());
+  await assertFails(empDb.collection("workspaces").doc(ADMIN_UID).collection("approvedTickets").get());
+  await assertFails(empDb.collection("workspaces").doc(ADMIN_UID).collection("approvedTickets").doc("app_1").get());
+});
+
+test("Alerts: Admin sends unread alert, target Employee acknowledges once to read", async () => {
+  await seedWorkspaceAndActiveEmployee();
+  const sent = new Date(Date.now() - 2000);
+  const ack = new Date(Date.now() - 1000);
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+  const empDb = testEnv.authenticatedContext(EMP_UID).firestore();
+
+  await assertSucceeds(
+    adminDb.collection("workspaces").doc(ADMIN_UID).collection("alerts").doc("al_1").set({
+      adminUid: ADMIN_UID,
+      targetEmployeeUid: EMP_UID,
+      targetDeviceLabel: "HP Timbang 1",
+      message: "Cek ulang timbangan!",
+      senderName: "Admin Gudang",
+      deliveryChannel: "LAN",
+      status: "unread",
+      sentAt: sent,
+    })
+  );
+
+  // Employee queries only their own alerts
+  await assertSucceeds(
+    empDb.collection("workspaces").doc(ADMIN_UID).collection("alerts").where("targetEmployeeUid", "==", EMP_UID).get()
+  );
+
+  // Employee acknowledges alert
+  await assertSucceeds(
+    empDb.collection("workspaces").doc(ADMIN_UID).collection("alerts").doc("al_1").update({
+      status: "read",
+      acknowledgedAt: ack,
+    })
+  );
+
+  // Terminal state lock: Employee cannot re-mutate status back to unread once read
+  await assertFails(
+    empDb.collection("workspaces").doc(ADMIN_UID).collection("alerts").doc("al_1").update({
+      status: "unread",
+      acknowledgedAt: ack,
+    })
+  );
+});
+
+test("Forwarded Order Invoice Alert: Admin sends checklist + image, Employee acks once & updates checklist quietly", async () => {
+  await seedWorkspaceAndActiveEmployee();
+  const sent = new Date(Date.now() - 2000);
+  const ack = new Date(Date.now() - 1000);
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+  const empDb = testEnv.authenticatedContext(EMP_UID).firestore();
+
+  await assertSucceeds(
+    adminDb.collection("workspaces").doc(ADMIN_UID).collection("alerts").doc("ord_1").set({
+      adminUid: ADMIN_UID,
+      targetEmployeeUid: EMP_UID,
+      targetDeviceLabel: "HP Timbang 1",
+      message: "Siapkan order Koperasi Merah Putih",
+      senderName: "Admin Gudang",
+      deliveryChannel: "FIRESTORE",
+      status: "unread",
+      sentAt: sent,
+      alertType: "ORDER_INVOICE",
+      invoiceNumber: "INV3766595",
+      recipientName: "Koperasi Merah Putih - Maninili Induk",
+      checklistItems: [
+        { id: "i1", name: "Hollow Plafon 3x3x0.3", quantity: "60.00 btg", checked: false },
+        { id: "i2", name: "Paku Beton 2\"", quantity: "2.00 dz", checked: false },
+      ],
+      imageBase64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    })
+  );
+
+  // Employee acknowledges to read
+  await assertSucceeds(
+    empDb.collection("workspaces").doc(ADMIN_UID).collection("alerts").doc("ord_1").update({
+      status: "read",
+      acknowledgedAt: ack,
+    })
+  );
+
+  // After reading, employee can toggle checklist items quietly without altering status or admin content
+  await assertSucceeds(
+    empDb.collection("workspaces").doc(ADMIN_UID).collection("alerts").doc("ord_1").update({
+      checklistItems: [
+        { id: "i1", name: "Hollow Plafon 3x3x0.3", quantity: "60.00 btg", checked: true },
+        { id: "i2", name: "Paku Beton 2\"", quantity: "2.00 dz", checked: false },
+      ],
+    })
+  );
+
+  // Employee cannot overwrite invoiceNumber or message after reading
+  await assertFails(
+    empDb.collection("workspaces").doc(ADMIN_UID).collection("alerts").doc("ord_1").update({
+      message: "Diubah karyawan",
+    })
+  );
+});
+
+test("Stock Book: Admin owns stockMeta/stockPrivate/stockPublic; Employee is read-only on allowed categories and never sees stockPrivate", async () => {
+  await seedWorkspaceAndActiveEmployee();
+  const now = new Date(Date.now() - 1000);
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+  const empDb = testEnv.authenticatedContext(EMP_UID).firestore();
+  const strangerDb = testEnv.authenticatedContext(OTHER_UID).firestore();
+
+  // Admin writes stockMeta allowing ATAP_PLAFON & PARALON_PIPA (revoking HASIL_BUMI)
+  await assertSucceeds(
+    adminDb.collection("workspaces").doc(ADMIN_UID).collection("config").doc("stockMeta").set({
+      adminUid: ADMIN_UID,
+      allowedCategories: ["ATAP_PLAFON", "PARALON_PIPA"],
+      totalItems: 2,
+      lastStockUpdatedAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Admin writes confidential stockPrivate (with ratePerUnit) & employee-safe stockPublic (without ratePerUnit)
+  await assertSucceeds(
+    adminDb.collection("workspaces").doc(ADMIN_UID).collection("stockPrivate").doc("HASIL_BUMI").set({
+      adminUid: ADMIN_UID,
+      categoryId: "HASIL_BUMI",
+      items: [{ id: "s1", name: "Cengkeh Kering", categoryId: "HASIL_BUMI", stockStatus: "POSITIVE", units: 120.5, uom: "Kg", ratePerUnit: 95000, defaultSalePrice: 110000 }],
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    adminDb.collection("workspaces").doc(ADMIN_UID).collection("stockPublic").doc("HASIL_BUMI").set({
+      adminUid: ADMIN_UID,
+      categoryId: "HASIL_BUMI",
+      items: [{ id: "s1", name: "Cengkeh Kering", categoryId: "HASIL_BUMI", stockStatus: "POSITIVE", units: 120.5, uom: "Kg", defaultSalePrice: 110000 }],
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    adminDb.collection("workspaces").doc(ADMIN_UID).collection("stockPublic").doc("ATAP_PLAFON").set({
+      adminUid: ADMIN_UID,
+      categoryId: "ATAP_PLAFON",
+      items: [{ id: "s2", name: "Seng Gelombang", categoryId: "ATAP_PLAFON", stockStatus: "UNKNOWN", uom: "Lbr", defaultSalePrice: 65000 }],
+      updatedAt: now,
+    })
+  );
+
+  // Employee can read stockMeta and allowed ATAP_PLAFON public bucket
+  await assertSucceeds(empDb.collection("workspaces").doc(ADMIN_UID).collection("config").doc("stockMeta").get());
+  await assertSucceeds(empDb.collection("workspaces").doc(ADMIN_UID).collection("stockPublic").doc("ATAP_PLAFON").get());
+
+  // Employee CANNOT read revoked HASIL_BUMI category or list stockPublic blindly
+  await assertFails(empDb.collection("workspaces").doc(ADMIN_UID).collection("stockPublic").doc("HASIL_BUMI").get());
+  await assertFails(empDb.collection("workspaces").doc(ADMIN_UID).collection("stockPublic").get());
+
+  // Employee NEVER can read or list stockPrivate (confidential purchase cost)
+  await assertFails(empDb.collection("workspaces").doc(ADMIN_UID).collection("stockPrivate").doc("HASIL_BUMI").get());
+  await assertFails(empDb.collection("workspaces").doc(ADMIN_UID).collection("stockPrivate").get());
+
+  // Employee is strictly read-only (cannot edit stockMeta or stockPublic)
+  await assertFails(
+    empDb.collection("workspaces").doc(ADMIN_UID).collection("config").doc("stockMeta").update({
+      allowedCategories: ["HASIL_BUMI", "ATAP_PLAFON"],
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    empDb.collection("workspaces").doc(ADMIN_UID).collection("stockPublic").doc("ATAP_PLAFON").update({
+      items: [],
+      updatedAt: now,
+    })
+  );
+
+  // Stranger denied everywhere
+  await assertFails(strangerDb.collection("workspaces").doc(ADMIN_UID).collection("config").doc("stockMeta").get());
+  await assertFails(strangerDb.collection("workspaces").doc(ADMIN_UID).collection("stockPublic").doc("ATAP_PLAFON").get());
+
+  // Admin can revoke ATAP_PLAFON -> Employee immediately loses read access
+  await assertSucceeds(
+    adminDb.collection("workspaces").doc(ADMIN_UID).collection("config").doc("stockMeta").update({
+      allowedCategories: ["PARALON_PIPA"],
+      updatedAt: now,
+    })
+  );
+  await assertFails(empDb.collection("workspaces").doc(ADMIN_UID).collection("stockPublic").doc("ATAP_PLAFON").get());
+});
+
+test("StockOverrides (Admin-only), AppUpdate push config, and Employee live app version reporting", async () => {
+  await seedWorkspaceAndActiveEmployee();
+  const now = new Date(Date.now() - 1000);
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+  const empDb = testEnv.authenticatedContext(EMP_UID).firestore();
+  const strangerDb = testEnv.authenticatedContext(OTHER_UID).firestore();
+
+  // 1. Admin writes config/stockOverrides; Employee & Stranger CANNOT read or write it
+  await assertSucceeds(
+    adminDb.collection("workspaces").doc(ADMIN_UID).collection("config").doc("stockOverrides").set({
+      adminUid: ADMIN_UID,
+      overridesByItemKey: { "paku payung|dos": "ATAP_PLAFON" },
+      overridesByName: { "paku payung": "ATAP_PLAFON" },
+      updatedAt: now,
+    })
+  );
+  await assertFails(empDb.collection("workspaces").doc(ADMIN_UID).collection("config").doc("stockOverrides").get());
+  await assertFails(strangerDb.collection("workspaces").doc(ADMIN_UID).collection("config").doc("stockOverrides").get());
+
+  // 2. Admin pushes config/appUpdate with testing track URL; Employee can read it, cannot modify it
+  await assertSucceeds(
+    adminDb.collection("workspaces").doc(ADMIN_UID).collection("config").doc("appUpdate").set({
+      adminUid: ADMIN_UID,
+      targetVersionCode: 4,
+      targetVersionName: "4.0",
+      testingTrack: "INTERNAL_TESTING",
+      playStoreUrl: "https://play.google.com/apps/testing/com.aistudio.timbanggudang.rkmvqp",
+      releaseNotes: "Update v4.0 Buku Stok Pintar",
+      pushId: "push_001",
+      pushedAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(empDb.collection("workspaces").doc(ADMIN_UID).collection("config").doc("appUpdate").get());
+  await assertFails(strangerDb.collection("workspaces").doc(ADMIN_UID).collection("config").doc("appUpdate").get());
+  await assertFails(
+    empDb.collection("workspaces").doc(ADMIN_UID).collection("config").doc("appUpdate").update({
+      targetVersionCode: 99,
+      updatedAt: now,
+    })
+  );
+
+  // 3. Active Employee reports installed appVersionCode & appVersionName on own device doc
+  await assertSucceeds(
+    empDb.collection("workspaces").doc(ADMIN_UID).collection("devices").doc(EMP_UID).update({
+      appVersionCode: 3,
+      appVersionName: "3.0",
+      updatedAt: now,
+    })
+  );
+  // Revoked employee loses access to appUpdate
+  await assertSucceeds(
+    adminDb.collection("workspaces").doc(ADMIN_UID).collection("devices").doc(EMP_UID).update({
+      status: "revoked",
+      updatedAt: now,
+    })
+  );
+  await assertFails(empDb.collection("workspaces").doc(ADMIN_UID).collection("config").doc("appUpdate").get());
+});
+
+
+
