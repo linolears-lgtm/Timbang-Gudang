@@ -10,7 +10,11 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import com.example.domain.ApprovedTicket
+import com.example.domain.AuditCaptureSource
+import com.example.domain.AuditPhotoRecord
 import com.example.domain.Commodity
 import com.example.domain.NotaMode
 import kotlinx.coroutines.flow.Flow
@@ -125,6 +129,36 @@ data class DraftTicketEntity(
     val updatedAtMillis: Long
 )
 
+@Entity(tableName = "audit_photos")
+data class AuditPhotoEntity(
+    @PrimaryKey val photoId: String,
+    val ticketScopeId: String,
+    val rowIndex: Int,
+    val rowId: String,
+    val weightKg: Double,
+    val captureSource: String,
+    val localFilePath: String,
+    val fileSizeBytes: Int,
+    val capturedAtMillis: Long,
+    val cloudSynced: Boolean,
+    val driveBackedUp: Boolean
+) {
+    fun toDomain(webpBase64: String = "") = AuditPhotoRecord(
+        photoId = photoId,
+        ticketScopeId = ticketScopeId,
+        rowIndex = rowIndex,
+        rowId = rowId,
+        weightKg = weightKg,
+        captureSource = AuditCaptureSource.fromRaw(captureSource),
+        localFilePath = localFilePath,
+        webpBase64 = webpBase64,
+        fileSizeBytes = fileSizeBytes,
+        capturedAtMillis = capturedAtMillis,
+        cloudSynced = cloudSynced,
+        driveBackedUp = driveBackedUp
+    )
+}
+
 @Dao
 interface CommodityDao {
     @Query("SELECT * FROM commodities ORDER BY sortOrder ASC, name ASC")
@@ -188,17 +222,91 @@ interface DraftTicketDao {
     suspend fun deleteAll()
 }
 
+@Dao
+interface AuditPhotoDao {
+    @Query("SELECT * FROM audit_photos WHERE ticketScopeId = :ticketScopeId ORDER BY rowIndex ASC, capturedAtMillis DESC")
+    fun observeForTicket(ticketScopeId: String): Flow<List<AuditPhotoEntity>>
+
+    @Query("SELECT * FROM audit_photos WHERE ticketScopeId = :ticketScopeId ORDER BY rowIndex ASC, capturedAtMillis DESC")
+    suspend fun getForTicket(ticketScopeId: String): List<AuditPhotoEntity>
+
+    @Query("SELECT * FROM audit_photos WHERE ticketScopeId = :ticketScopeId AND rowIndex = :rowIndex")
+    suspend fun getForCell(ticketScopeId: String, rowIndex: Int): List<AuditPhotoEntity>
+
+    @Query("SELECT * FROM audit_photos WHERE cloudSynced = 0 ORDER BY capturedAtMillis ASC LIMIT 100")
+    suspend fun getUnsynced(): List<AuditPhotoEntity>
+
+    @Query("SELECT * FROM audit_photos WHERE ticketScopeId = :ticketScopeId AND driveBackedUp = 0 ORDER BY rowIndex ASC")
+    suspend fun getUnbackedUpForDrive(ticketScopeId: String): List<AuditPhotoEntity>
+
+    @Query("SELECT * FROM audit_photos WHERE capturedAtMillis < :cutoffMillis")
+    suspend fun getOlderThan(cutoffMillis: Long): List<AuditPhotoEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: AuditPhotoEntity)
+
+    @Query("UPDATE audit_photos SET ticketScopeId = :newScopeId WHERE photoId IN (:photoIds)")
+    suspend fun rebindScope(photoIds: List<String>, newScopeId: String)
+
+    @Query("UPDATE audit_photos SET cloudSynced = 1 WHERE photoId = :photoId")
+    suspend fun markCloudSynced(photoId: String)
+
+    @Query("UPDATE audit_photos SET driveBackedUp = 1 WHERE photoId IN (:photoIds)")
+    suspend fun markDriveBackedUp(photoIds: List<String>)
+
+    @Query("DELETE FROM audit_photos WHERE photoId = :photoId")
+    suspend fun deleteById(photoId: String)
+
+    @Query("DELETE FROM audit_photos WHERE photoId IN (:photoIds)")
+    suspend fun deleteByIds(photoIds: List<String>)
+
+    @Query("DELETE FROM audit_photos WHERE ticketScopeId = :ticketScopeId")
+    suspend fun deleteForTicket(ticketScopeId: String)
+
+    @Query("DELETE FROM audit_photos")
+    suspend fun deleteAll()
+}
+
 @Database(
-    entities = [CommodityEntity::class, ApprovedTicketEntity::class, DraftTicketEntity::class],
-    version = 1,
+    entities = [
+        CommodityEntity::class,
+        ApprovedTicketEntity::class,
+        DraftTicketEntity::class,
+        AuditPhotoEntity::class
+    ],
+    version = 2,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun commodityDao(): CommodityDao
     abstract fun approvedTicketDao(): ApprovedTicketDao
     abstract fun draftTicketDao(): DraftTicketDao
+    abstract fun auditPhotoDao(): AuditPhotoDao
 
     companion object {
+        private val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `audit_photos` (
+                        `photoId` TEXT NOT NULL,
+                        `ticketScopeId` TEXT NOT NULL,
+                        `rowIndex` INTEGER NOT NULL,
+                        `rowId` TEXT NOT NULL,
+                        `weightKg` REAL NOT NULL,
+                        `captureSource` TEXT NOT NULL,
+                        `localFilePath` TEXT NOT NULL,
+                        `fileSizeBytes` INTEGER NOT NULL,
+                        `capturedAtMillis` INTEGER NOT NULL,
+                        `cloudSynced` INTEGER NOT NULL,
+                        `driveBackedUp` INTEGER NOT NULL,
+                        PRIMARY KEY(`photoId`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         @Volatile
         private var instance: AppDatabase? = null
 
@@ -208,7 +316,11 @@ abstract class AppDatabase : RoomDatabase() {
                     context.applicationContext,
                     AppDatabase::class.java,
                     "timbang_gudang.db"
-                ).fallbackToDestructiveMigration(true).build().also { instance = it }
+                )
+                    .addMigrations(MIGRATION_1_2)
+                    .fallbackToDestructiveMigration(true)
+                    .build()
+                    .also { instance = it }
             }
         }
     }

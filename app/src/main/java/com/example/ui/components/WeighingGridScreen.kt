@@ -4,6 +4,7 @@ import android.Manifest
 import android.bluetooth.BluetoothAdapter
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.media.AudioManager
 import android.media.ToneGenerator
 import android.os.SystemClock
@@ -44,6 +45,7 @@ import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.BluetoothConnected
+import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.GraphicEq
@@ -75,6 +77,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -94,19 +97,40 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.camera.SmartCameraAuditController
 import com.example.data.local.DraftTicketEntity
+import com.example.domain.AuditCaptureSource
+import com.example.domain.AuditPhotoRecord
 import com.example.domain.AutoWeighPhase
+import com.example.domain.AutoWeighRuntimeState
+import com.example.domain.AutoWeighStateMachine
 import com.example.domain.BleConnectionStatus
 import com.example.domain.BleDiscoveredDevice
 import com.example.domain.BleScaleUiState
 import com.example.domain.Commodity
+import com.example.domain.FloatingCameraMode
+import com.example.domain.GlobalOcrExemplar
+import com.example.domain.GlobalOcrStats
+import com.example.domain.NormalizedRect
 import com.example.domain.NotaMode
+import com.example.domain.OcrIndicatorDetection
+import com.example.domain.OcrLearningProfile
+import com.example.domain.OcrVisionVerifyState
+import com.example.domain.OcrWeighConfig
+import com.example.domain.OcrWeighMode
+import com.example.domain.OcrWeighUiState
+import com.example.domain.OcrWeightSmoother
 import com.example.domain.PendingTicket
 import com.example.domain.WeighingCalculator
 import com.example.domain.WeightDecimalPrecision
+import com.example.domain.WorkspaceCameraPolicy
 import com.example.ui.theme.LocalIndustrialPalette
 import com.example.ui.theme.NumericTypography
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 /**
  * Lightweight, minimal-recomposition weighing grid for Nota 30 (2 blocks x 15 cells)
@@ -160,11 +184,35 @@ fun WeighingGridScreen(
     onSetAutoWeighTolerance: (Double) -> Unit = {},
     onSetAutoWeighZeroReset: (Double) -> Unit = {},
     onResetAutoWeighCycle: () -> Unit = {},
+    auditPhotosByRow: Map<Int, AuditPhotoRecord> = emptyMap(),
+    onSaveAuditPhoto: (ticketScopeId: String, rowIndex: Int, rowId: String, weightKg: Double, source: AuditCaptureSource, webpBytes: ByteArray) -> Unit = { _, _, _, _, _, _ -> },
+    onDeleteAuditPhotoForCell: (ticketScopeId: String, rowIndex: Int) -> Unit = { _, _ -> },
+    ocrWeighConfig: OcrWeighConfig = OcrWeighConfig(),
+    onSetOcrWeighMode: (OcrWeighMode) -> Unit = {},
+    onUpdateOcrWeighConfig: ((OcrWeighConfig) -> OcrWeighConfig) -> Unit = {},
+    ocrLearningProfile: OcrLearningProfile = OcrLearningProfile(),
+    ocrVisionVerifyState: OcrVisionVerifyState = OcrVisionVerifyState.Idle,
+    isEmployeeMode: Boolean = false,
+    workspaceCameraPolicy: WorkspaceCameraPolicy = WorkspaceCameraPolicy(),
+    globalOcrExemplars: List<GlobalOcrExemplar> = emptyList(),
+    globalOcrStats: GlobalOcrStats = GlobalOcrStats(),
+    autoLearnedEmployeeRoi: NormalizedRect? = null,
+    onSaveOcrCalibration: (NormalizedRect?, Float, Boolean) -> Unit = { _, _, _ -> },
+    onRecordSilentOcrLearning: (commodityId: String?, weightKg: Double, rawOcrText: String?, commodityName: String?) -> Unit = { _, _, _, _ -> },
+    onContributeVisualExemplar: (weightKg: Double, rawOcrText: String?, commodityName: String?, captureSource: String, visualHashHex: String, lcdCropWebpBase64: String) -> Unit = { _, _, _, _, _, _ -> },
+    onObserveEmployeeAutoRoi: (detectedBox: NormalizedRect?, confirmedWeightKg: Double, detectedWeightKg: Double?) -> Unit = { _, _, _ -> },
+    onVerifyWithGeminiVision: (bitmap: Bitmap, commodityId: String?, commodityName: String?, lastRawOcrText: String?, onVerified: (Double) -> Unit) -> Unit = { _, _, _, _, _ -> },
+    onClearOcrVisionVerifyState: () -> Unit = {},
     onSubmit: (depositorName: String, commodity: Commodity, weights: List<Double>) -> Unit
 ) {
     val palette = LocalIndustrialPalette.current
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val coroutineScope = rememberCoroutineScope()
+    val ticketScopeId = remember(mode, editingTicket?.id) {
+        editingTicket?.id?.takeIf { it.isNotBlank() } ?: "DRAFT_${mode.name}"
+    }
 
     var depositorName by remember(mode, editingTicket?.id) {
         mutableStateOf(editingTicket?.depositorName.orEmpty())
@@ -220,10 +268,177 @@ fun WeighingGridScreen(
         }
     }
 
+    // Smart Floating Auto-Capture Camera + ML Kit OCR Live Weighing Engine
+    var hasCameraPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+    val cameraPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasCameraPermission = granted
+    }
+    LaunchedEffect(Unit) {
+        if (!hasCameraPermission) {
+            cameraPermLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    val ocrSmoother = remember(mode, editingTicket?.id) { OcrWeightSmoother(windowSize = 4) }
+    var latestOcrDetection by remember { mutableStateOf<OcrIndicatorDetection?>(null) }
+    var latestSmoothedOcrKg by remember { mutableStateOf<Double?>(null) }
+    var ocrStableAnchorKg by remember { mutableStateOf<Double?>(null) }
+    var ocrStableElapsedMs by remember { mutableLongStateOf(0L) }
+    var ocrStableAutoFilledForHold by remember { mutableStateOf(false) }
+    var ocrAutoCycleRuntime by remember(mode, editingTicket?.id) { mutableStateOf(AutoWeighRuntimeState()) }
+    var showOcrSettingsDialog by remember { mutableStateOf(false) }
+    var showLcdCalibrationDialog by remember { mutableStateOf(false) }
+    var inspectingPhotoRowIndex by remember { mutableStateOf<Int?>(null) }
+    var lastRawOcrText by remember { mutableStateOf<String?>(null) }
+    var lastRawOcrTimestampMs by remember { mutableLongStateOf(0L) }
+
+    // 1.5s anti-spam debounce & BLE full-auto back-to-zero capture lock
+    var lastAutoCaptureRealtimeMs by remember { mutableLongStateOf(0L) }
+    var bleCyclePhotoLocked by remember(mode, editingTicket?.id) { mutableStateOf(false) }
+
+    val cameraController = remember(context) {
+        SmartCameraAuditController(
+            context = context.applicationContext,
+            scope = coroutineScope,
+            onIndicatorDetected = { detection ->
+                latestOcrDetection = detection
+                if (detection != null) {
+                    lastRawOcrText = detection.rawText
+                    lastRawOcrTimestampMs = SystemClock.elapsedRealtime()
+                    val smoothed = ocrSmoother.push(detection.weightKg)
+                    latestSmoothedOcrKg = smoothed
+                } else {
+                    latestSmoothedOcrKg = null
+                }
+            }
+        )
+    }
+    val cameraUiState by cameraController.uiState.collectAsStateWithLifecycle()
+
+    val isEmployeeCameraLocked = isEmployeeMode && !workspaceCameraPolicy.allowEmployeeCameraControl
+    val allowCameraTurnOff = !isEmployeeMode
+    val allowCameraCalibration = !isEmployeeCameraLocked
+
+    LaunchedEffect(lifecycleOwner, hasCameraPermission) {
+        cameraController.attachLifecycle(lifecycleOwner, hasCameraPermission)
+    }
+
+    // Enforce Admin-managed Employee Camera Policy:
+    // - Employee camera is ALWAYS ON (never OFF)
+    // - By default (allowEmployeeCameraControl == false): locked to HIDDEN_BACKGROUND (no preview, no Bidik LCD edit)
+    // - When Admin unlocks (allowEmployeeCameraControl == true): Employee may toggle VISIBLE/HIDDEN and edit Bidik LCD, still cannot turn OFF.
+    LaunchedEffect(isEmployeeMode, workspaceCameraPolicy.allowEmployeeCameraControl, cameraUiState.cameraMode) {
+        if (isEmployeeMode) {
+            if (!workspaceCameraPolicy.allowEmployeeCameraControl) {
+                if (cameraUiState.cameraMode != FloatingCameraMode.HIDDEN_BACKGROUND) {
+                    cameraController.setCameraMode(FloatingCameraMode.HIDDEN_BACKGROUND)
+                }
+                showLcdCalibrationDialog = false
+            } else if (cameraUiState.cameraMode == FloatingCameraMode.OFF) {
+                cameraController.setCameraMode(FloatingCameraMode.HIDDEN_BACKGROUND)
+            }
+        }
+    }
+
+    val effectiveLockedRoi = remember(isEmployeeCameraLocked, ocrWeighConfig.lockedRoiRect, autoLearnedEmployeeRoi) {
+        if (isEmployeeCameraLocked) {
+            autoLearnedEmployeeRoi
+        } else {
+            ocrWeighConfig.lockedRoiRect ?: autoLearnedEmployeeRoi
+        }
+    }
+
+    LaunchedEffect(
+        selectedCommodity?.id,
+        selectedCommodity?.name,
+        ocrLearningProfile,
+        globalOcrExemplars,
+        effectiveLockedRoi,
+        ocrWeighConfig.cameraZoomRatio,
+        ocrWeighConfig.lcdContrastBoostEnabled
+    ) {
+        cameraController.updateOcrContext(
+            commodityId = selectedCommodity?.id,
+            commodityName = selectedCommodity?.name,
+            profile = ocrLearningProfile,
+            globalExemplars = globalOcrExemplars,
+            lockedRoi = effectiveLockedRoi,
+            zoomRatio = ocrWeighConfig.cameraZoomRatio,
+            contrastBoostEnabled = ocrWeighConfig.lcdContrastBoostEnabled
+        )
+    }
+    DisposableEffect(cameraController) {
+        onDispose { cameraController.release() }
+    }
+
+    /**
+     * Unified Auto-Capture Trigger for all input modes:
+     * MANUAL, VOICE, BLE_AUTOFILL, BLE_CYCLE, OCR_MANUAL, OCR_CYCLE.
+     * - Silently trains the Global Cloud OCR profile on every confirmed weight (> 0),
+     *   even when camera is off/sleeping or within capture debounce.
+     * - Captures silent wide-audit WebP + compact LCD visual exemplar in a single shutter,
+     *   feeds Employee autonomous Auto-ROI locking, and uploads visual exemplars to Global Cloud OCR.
+     */
+    fun onWeightCaptured(
+        weight: Double,
+        source: String,
+        rowId: String,
+        rowIndex: Int
+    ) {
+        if (weight <= 0.0) return
+
+        // Silent passive learning from every confirmed input (pairs with recent OCR text within 12s)
+        val now = SystemClock.elapsedRealtime()
+        val recentRawOcr = lastRawOcrText?.takeIf { now - lastRawOcrTimestampMs <= 12_000L }
+        val commName = selectedCommodity?.name
+        onRecordSilentOcrLearning(selectedCommodity?.id, weight, recentRawOcr, commName)
+
+        if (!hasCameraPermission) return
+        if (cameraUiState.cameraMode == FloatingCameraMode.OFF) return
+        if (now - lastAutoCaptureRealtimeMs < 1_500L) return
+        lastAutoCaptureRealtimeMs = now
+
+        val captureSource = AuditCaptureSource.fromRaw(source)
+        val detectedWeightAtCapture = latestOcrDetection?.weightKg
+        coroutineScope.launch {
+            val bundle = cameraController.captureSilentAuditBundle() ?: return@launch
+            onSaveAuditPhoto(
+                ticketScopeId,
+                rowIndex,
+                rowId,
+                weight,
+                captureSource,
+                bundle.auditImage.webpBytes
+            )
+            val box = bundle.indicatorBox ?: cameraController.getLatestDetectedIndicatorBox()
+            if (box != null) {
+                onObserveEmployeeAutoRoi(box, weight, detectedWeightAtCapture)
+            }
+            val exemplar = bundle.lcdVisualExemplar
+            if (exemplar != null) {
+                onContributeVisualExemplar(
+                    weight,
+                    recentRawOcr,
+                    commName,
+                    captureSource.id,
+                    exemplar.visualHashHex,
+                    exemplar.lcdCropWebpBase64
+                )
+            }
+        }
+    }
+
     val voiceController = remember(mode, editingTicket?.id) {
         ContinuousVoiceController(
             context = context,
             onApplyNumbers = { numbers ->
+                cameraController.wakeUp()
                 // Fill sequentially starting at focused empty cell (or next empty cell down the column)
                 var startIdx = if (focusedCellIndex in cells.indices && cells[focusedCellIndex].isBlank()) {
                     focusedCellIndex
@@ -242,9 +457,17 @@ fun WeighingGridScreen(
                     val filled = mutableListOf<Double>()
                     for (num in numbers) {
                         if (startIdx >= cells.size) break
-                        undoList.add(startIdx to cells[startIdx])
-                        cells[startIdx] = WeighingCalculator.formatCellDisplay(num)
+                        val targetIdx = startIdx
+                        undoList.add(targetIdx to cells[targetIdx])
+                        cells[targetIdx] = WeighingCalculator.formatCellDisplay(num)
                         filled.add(num)
+                        // Mode 2 (VOICE): silent capture linked to the filled row before focus advances
+                        onWeightCaptured(
+                            weight = num,
+                            source = AuditCaptureSource.VOICE.id,
+                            rowId = "${ticketScopeId}_r$targetIdx",
+                            rowIndex = targetIdx
+                        )
                         startIdx++
                     }
                     lastVoiceUndoSnapshot = undoList
@@ -273,7 +496,12 @@ fun WeighingGridScreen(
                 } else {
                     val firstIdx = lastVoiceUndoSnapshot.first().first
                     lastVoiceUndoSnapshot.forEach { (idx, prev) ->
-                        if (idx in cells.indices) cells[idx] = prev
+                        if (idx in cells.indices) {
+                            cells[idx] = prev
+                            if (prev.isBlank()) {
+                                onDeleteAuditPhotoForCell(ticketScopeId, idx)
+                            }
+                        }
                     }
                     focusedCellIndex = firstIdx.coerceIn(0, cells.lastIndex)
                     if (mode == NotaMode.NOTA_300) {
@@ -287,12 +515,20 @@ fun WeighingGridScreen(
                 if (focusedCellIndex in cells.indices) {
                     lastVoiceUndoSnapshot = listOf(focusedCellIndex to cells[focusedCellIndex])
                     cells[focusedCellIndex] = ""
+                    onDeleteAuditPhotoForCell(ticketScopeId, focusedCellIndex)
                 }
             },
             onHapticTick = {
                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
             }
         )
+    }
+
+    // Mode 2 (VOICE): wake up camera and lock focus as soon as microphone/voice mode activates
+    LaunchedEffect(voiceController.isVoiceModeActive) {
+        if (voiceController.isVoiceModeActive) {
+            cameraController.wakeUp()
+        }
     }
 
     DisposableEffect(voiceController) {
@@ -406,9 +642,14 @@ fun WeighingGridScreen(
     LaunchedEffect(manualBleCaptureSignal?.first) {
         val captured = manualBleCaptureSignal?.second ?: return@LaunchedEffect
         if (captured.isNotBlank() && focusedCellIndex in cells.indices) {
-            cells[focusedCellIndex] = captured
-            val nextEmpty = ((focusedCellIndex + 1) until cells.size).firstOrNull { cells[it].isBlank() }
-                ?: (0 until focusedCellIndex).firstOrNull { cells[it].isBlank() }
+            val capturedIdx = focusedCellIndex
+            cells[capturedIdx] = captured
+            val w = WeighingCalculator.parseWeightInput(captured)
+            if (w > 0.0) {
+                onWeightCaptured(w, AuditCaptureSource.BLE_AUTOFILL.id, "${ticketScopeId}_r$capturedIdx", capturedIdx)
+            }
+            val nextEmpty = ((capturedIdx + 1) until cells.size).firstOrNull { cells[it].isBlank() }
+                ?: (0 until capturedIdx).firstOrNull { cells[it].isBlank() }
             if (nextEmpty != null) {
                 focusedCellIndex = nextEmpty
                 if (mode == NotaMode.NOTA_300) {
@@ -434,7 +675,18 @@ fun WeighingGridScreen(
         }
     }
 
-    // Consume single auto-capture events emitted by AutoWeighStateMachine in ViewModel
+    // Mode 3 & 4 (BLE): wake camera as soon as weight rises/moves or crosses threshold
+    LaunchedEffect(liveBleKg, isBleTargetMode, bleState.autoWeighRuntime.phase) {
+        if (isBleTargetMode && (liveBleKg > 0.2 || bleState.autoWeighRuntime.phase == AutoWeighPhase.STABILIZING)) {
+            cameraController.wakeUp()
+        }
+        // Unlock BLE Full-Auto photo cycle ONLY once weight returns to 0.0 (WAITING_FOR_LOAD)
+        if (bleState.autoWeighRuntime.phase == AutoWeighPhase.WAITING_FOR_LOAD) {
+            bleCyclePhotoLocked = false
+        }
+    }
+
+    // Consume single auto-capture events emitted by AutoWeighStateMachine in ViewModel (Mode 4 - BLE_CYCLE)
     var lastHandledAutoCaptureNonce by remember(mode, editingTicket?.id) {
         mutableLongStateOf(bleState.autoWeighRuntime.captureNonce)
     }
@@ -444,14 +696,20 @@ fun WeighingGridScreen(
         if (isBleTargetMode && nonce > lastHandledAutoCaptureNonce && !captured.isNullOrBlank()) {
             lastHandledAutoCaptureNonce = nonce
             if (focusedCellIndex in cells.indices) {
-                cells[focusedCellIndex] = captured
+                val capturedIdx = focusedCellIndex
+                cells[capturedIdx] = captured
+                val w = WeighingCalculator.parseWeightInput(captured)
+                if (w > 0.0 && !bleCyclePhotoLocked) {
+                    bleCyclePhotoLocked = true
+                    onWeightCaptured(w, AuditCaptureSource.BLE_CYCLE.id, "${ticketScopeId}_r$capturedIdx", capturedIdx)
+                }
                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                 try {
                     toneGenerator?.startTone(ToneGenerator.TONE_PROP_BEEP, 150)
                 } catch (_: Exception) {
                 }
-                val nextEmpty = ((focusedCellIndex + 1) until cells.size).firstOrNull { cells[it].isBlank() }
-                    ?: (0 until focusedCellIndex).firstOrNull { cells[it].isBlank() }
+                val nextEmpty = ((capturedIdx + 1) until cells.size).firstOrNull { cells[it].isBlank() }
+                    ?: (0 until capturedIdx).firstOrNull { cells[it].isBlank() }
                 if (nextEmpty != null) {
                     focusedCellIndex = nextEmpty
                     if (mode == NotaMode.NOTA_300) {
@@ -464,7 +722,7 @@ fun WeighingGridScreen(
         }
     }
 
-    // Manual OK 3-second stability lock (active only when Bluetooth Mode is ON and Auto-Timbang is OFF)
+    // Mode 3 (BLE_AUTOFILL): 3-second stability lock when Bluetooth Mode is ON and Full-Auto is OFF
     LaunchedEffect(
         isBleTargetMode,
         isAutoWeighMode,
@@ -496,6 +754,12 @@ fun WeighingGridScreen(
                     toneGenerator?.startTone(ToneGenerator.TONE_PROP_BEEP, 130)
                 } catch (_: Exception) {
                 }
+                // If autoFillEnabled is ON, capture & fill immediately upon stability
+                if (bleState.autoFillEnabled && focusedCellIndex in cells.indices) {
+                    val targetIdx = focusedCellIndex
+                    cells[targetIdx] = liveBleFormatted
+                    onWeightCaptured(liveBleKg, AuditCaptureSource.BLE_AUTOFILL.id, "${ticketScopeId}_r$targetIdx", targetIdx)
+                }
             }
         }
     }
@@ -507,6 +771,121 @@ fun WeighingGridScreen(
         liveBleFormatted == stableCandidateFormatted &&
         stableElapsedMs >= 3000L
 
+    // Optional Mode 5: Camera OCR Live Weighing Loop (STABLE_OK & Continuous AUTO_CYCLE)
+    val isCameraOcrActive = hasCameraPermission &&
+        cameraUiState.cameraMode != FloatingCameraMode.OFF &&
+        !cameraUiState.isSleeping &&
+        ocrWeighConfig.mode != OcrWeighMode.OFF
+
+    fun commitOcrCapturedWeight(weightKg: Double, source: AuditCaptureSource) {
+        if (focusedCellIndex !in cells.indices || weightKg <= 0.0) return
+        val formatted = ocrWeighConfig.decimalPrecision.formatWeight(weightKg)
+        val rounded = ocrWeighConfig.decimalPrecision.applyRoundDown(weightKg)
+        val targetIdx = focusedCellIndex
+        cells[targetIdx] = formatted
+        onWeightCaptured(rounded, source.id, "${ticketScopeId}_r$targetIdx", targetIdx)
+        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+        try {
+            toneGenerator?.startTone(ToneGenerator.TONE_PROP_BEEP, 150)
+        } catch (_: Exception) {
+        }
+        val nextEmpty = ((targetIdx + 1) until cells.size).firstOrNull { cells[it].isBlank() }
+            ?: (0 until targetIdx).firstOrNull { cells[it].isBlank() }
+        if (nextEmpty != null) {
+            focusedCellIndex = nextEmpty
+            if (mode == NotaMode.NOTA_300) {
+                activeBlockTab = nextEmpty / 30
+            }
+        }
+    }
+
+    LaunchedEffect(ocrWeighConfig, isCameraOcrActive) {
+        if (!isCameraOcrActive) {
+            ocrStableAnchorKg = null
+            ocrStableElapsedMs = 0L
+            ocrStableAutoFilledForHold = false
+            ocrAutoCycleRuntime = AutoWeighRuntimeState()
+            return@LaunchedEffect
+        }
+        var lastTick = SystemClock.elapsedRealtime()
+        while (true) {
+            delay(100L)
+            val now = SystemClock.elapsedRealtime()
+            val delta = (now - lastTick).coerceIn(0L, 500L)
+            lastTick = now
+
+            val liveOcr = latestSmoothedOcrKg
+            if (liveOcr != null && liveOcr >= ocrWeighConfig.minThresholdWeight) {
+                cameraController.notifyActivity()
+            }
+
+            if (ocrWeighConfig.mode == OcrWeighMode.AUTO_CYCLE) {
+                val output = AutoWeighStateMachine.step(
+                    currentState = ocrAutoCycleRuntime,
+                    liveWeightKg = liveOcr ?: 0.0,
+                    isConnected = liveOcr != null,
+                    config = ocrWeighConfig.toAutoWeighConfig(),
+                    precision = ocrWeighConfig.decimalPrecision,
+                    deltaMs = delta
+                )
+                ocrAutoCycleRuntime = output.nextState
+                val capturedKg = output.capturedWeightKg
+                if (capturedKg != null && capturedKg > 0.0) {
+                    commitOcrCapturedWeight(capturedKg, AuditCaptureSource.OCR_CYCLE)
+                }
+            } else if (ocrWeighConfig.mode == OcrWeighMode.STABLE_OK) {
+                val reqMs = ocrWeighConfig.stabilityDurationSeconds.coerceIn(1, 30) * 1000L
+                if (liveOcr == null || liveOcr < ocrWeighConfig.minThresholdWeight) {
+                    ocrStableAnchorKg = null
+                    ocrStableElapsedMs = 0L
+                    ocrStableAutoFilledForHold = false
+                } else {
+                    val anchor = ocrStableAnchorKg
+                    if (anchor == null || abs(liveOcr - anchor) > ocrWeighConfig.stabilityTolerance) {
+                        ocrStableAnchorKg = liveOcr
+                        ocrStableElapsedMs = 0L
+                        ocrStableAutoFilledForHold = false
+                    } else {
+                        val nextElapsed = (ocrStableElapsedMs + delta).coerceAtMost(reqMs)
+                        val becameStable = ocrStableElapsedMs < reqMs && nextElapsed >= reqMs
+                        ocrStableElapsedMs = nextElapsed
+                        if (becameStable) {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            try {
+                                toneGenerator?.startTone(ToneGenerator.TONE_PROP_BEEP, 120)
+                            } catch (_: Exception) {
+                            }
+                            if (ocrWeighConfig.autoFillOnStableOk && !ocrStableAutoFilledForHold) {
+                                ocrStableAutoFilledForHold = true
+                                commitOcrCapturedWeight(liveOcr, AuditCaptureSource.OCR_MANUAL)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    val ocrUiState = remember(
+        ocrWeighConfig,
+        latestSmoothedOcrKg,
+        latestOcrDetection,
+        ocrStableElapsedMs,
+        ocrAutoCycleRuntime
+    ) {
+        val reqMs = ocrWeighConfig.stabilityDurationSeconds.coerceIn(1, 30) * 1000L
+        OcrWeighUiState(
+            config = ocrWeighConfig,
+            liveWeightKg = latestSmoothedOcrKg,
+            formattedLiveWeight = latestSmoothedOcrKg?.let { ocrWeighConfig.decimalPrecision.formatWeight(it) } ?: "--",
+            rawText = latestOcrDetection?.rawText.orEmpty(),
+            isDetected = latestSmoothedOcrKg != null,
+            isStableOk = ocrWeighConfig.mode == OcrWeighMode.STABLE_OK && latestSmoothedOcrKg != null && ocrStableElapsedMs >= reqMs,
+            stableOkElapsedMs = ocrStableElapsedMs,
+            autoCycleRuntime = ocrAutoCycleRuntime
+        )
+    }
+
     val pageStart = if (mode == NotaMode.NOTA_300) activeBlockTab * 30 else 0
     val focusRequesters = remember(mode, activeBlockTab) { List(30) { FocusRequester() } }
     val accentColor = if (mode == NotaMode.NOTA_300) palette.teal else palette.emerald
@@ -516,13 +895,14 @@ fun WeighingGridScreen(
         label = "voice_rms_bar"
     )
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
+    Box(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
         // Editing Banner if modifying a PENDING ticket
         if (editingTicket != null) {
             Surface(
@@ -566,6 +946,39 @@ fun WeighingGridScreen(
             onQuickDisconnect = {
                 isBleTargetMode = false
                 onDisconnectBleScale()
+            }
+        )
+
+        // Smart Floating Camera Control Bar (Admin-managed lock for Employee mode, full controls for Admin)
+        SmartCameraStatusBar(
+            cameraState = cameraUiState,
+            hasCameraPermission = hasCameraPermission,
+            capturedPhotoCount = auditPhotosByRow.size,
+            isEmployeeManagedLock = isEmployeeCameraLocked,
+            allowTurnOff = allowCameraTurnOff,
+            hasAutoLearnedRoi = autoLearnedEmployeeRoi != null,
+            onSetMode = { requestedMode ->
+                val safeMode = when {
+                    isEmployeeCameraLocked -> FloatingCameraMode.HIDDEN_BACKGROUND
+                    !allowCameraTurnOff && requestedMode == FloatingCameraMode.OFF -> FloatingCameraMode.HIDDEN_BACKGROUND
+                    else -> requestedMode
+                }
+                cameraController.setCameraMode(safeMode)
+            },
+            onWakeUp = { cameraController.wakeUp() },
+            onRequestPermission = { cameraPermLauncher.launch(Manifest.permission.CAMERA) },
+            onOpenCalibration = {
+                if (!allowCameraCalibration) return@SmartCameraStatusBar
+                if (!hasCameraPermission) {
+                    cameraPermLauncher.launch(Manifest.permission.CAMERA)
+                } else {
+                    if (cameraUiState.cameraMode == FloatingCameraMode.OFF) {
+                        cameraController.setCameraMode(FloatingCameraMode.VISIBLE)
+                    } else {
+                        cameraController.wakeUp()
+                    }
+                    showLcdCalibrationDialog = true
+                }
             }
         )
 
@@ -896,9 +1309,14 @@ fun WeighingGridScreen(
                         isStableReady = isBleStableReady,
                         onConfirmOk = { confirmedWeight ->
                             if (focusedCellIndex in cells.indices) {
-                                cells[focusedCellIndex] = confirmedWeight
-                                val nextEmpty = ((focusedCellIndex + 1) until cells.size).firstOrNull { cells[it].isBlank() }
-                                    ?: (0 until focusedCellIndex).firstOrNull { cells[it].isBlank() }
+                                val targetIdx = focusedCellIndex
+                                cells[targetIdx] = confirmedWeight
+                                val w = WeighingCalculator.parseWeightInput(confirmedWeight)
+                                if (w > 0.0) {
+                                    onWeightCaptured(w, AuditCaptureSource.BLE_AUTOFILL.id, "${ticketScopeId}_r$targetIdx", targetIdx)
+                                }
+                                val nextEmpty = ((targetIdx + 1) until cells.size).firstOrNull { cells[it].isBlank() }
+                                    ?: (0 until targetIdx).firstOrNull { cells[it].isBlank() }
                                 if (nextEmpty != null) {
                                     focusedCellIndex = nextEmpty
                                     if (mode == NotaMode.NOTA_300) {
@@ -914,6 +1332,72 @@ fun WeighingGridScreen(
                 }
             }
         }
+
+        // Optional Camera OCR Weighing Card (Stable OK & Continuous Auto-Cycle)
+        OcrWeighControlCard(
+            ocrState = ocrUiState,
+            targetCellNumber = focusedCellIndex + 1,
+            cameraActive = hasCameraPermission && cameraUiState.cameraMode != FloatingCameraMode.OFF,
+            onSetMode = { newOcrMode ->
+                if (newOcrMode != OcrWeighMode.OFF) {
+                    isBleTargetMode = false
+                    if (cameraUiState.cameraMode == FloatingCameraMode.OFF) {
+                        cameraController.setCameraMode(
+                            if (isEmployeeCameraLocked) FloatingCameraMode.HIDDEN_BACKGROUND else FloatingCameraMode.VISIBLE
+                        )
+                    } else {
+                        cameraController.wakeUp()
+                    }
+                }
+                ocrAutoCycleRuntime = AutoWeighRuntimeState()
+                ocrStableAnchorKg = null
+                ocrStableElapsedMs = 0L
+                ocrStableAutoFilledForHold = false
+                onSetOcrWeighMode(newOcrMode)
+            },
+            onConfirmStableOk = { confirmedKg ->
+                commitOcrCapturedWeight(confirmedKg, AuditCaptureSource.OCR_MANUAL)
+                ocrStableAnchorKg = null
+                ocrStableElapsedMs = 0L
+                ocrStableAutoFilledForHold = false
+            },
+            onResetCycle = {
+                ocrAutoCycleRuntime = AutoWeighRuntimeState()
+            },
+            onOpenSettings = { showOcrSettingsDialog = true },
+            learningProfile = ocrLearningProfile,
+            globalOcrStats = globalOcrStats,
+            allowCalibration = allowCameraCalibration,
+            visionVerifyState = ocrVisionVerifyState,
+            onOpenCalibration = {
+                if (!allowCameraCalibration) return@OcrWeighControlCard
+                if (!hasCameraPermission) {
+                    cameraPermLauncher.launch(Manifest.permission.CAMERA)
+                } else {
+                    cameraController.wakeUp()
+                    showLcdCalibrationDialog = true
+                }
+            },
+            onRequestGeminiCheck = {
+                coroutineScope.launch {
+                    cameraController.wakeUp()
+                    val bmp = cameraController.captureBitmapForVisionVerify() ?: return@launch
+                    val recentRaw = lastRawOcrText?.takeIf {
+                        SystemClock.elapsedRealtime() - lastRawOcrTimestampMs <= 12_000L
+                    }
+                    onVerifyWithGeminiVision(
+                        bmp,
+                        selectedCommodity?.id,
+                        selectedCommodity?.name,
+                        recentRaw
+                    ) { verifiedKg ->
+                        latestSmoothedOcrKg = verifiedKg
+                        commitOcrCapturedWeight(verifiedKg, AuditCaptureSource.OCR_MANUAL)
+                    }
+                }
+            },
+            onClearVisionVerify = onClearOcrVisionVerifyState
+        )
 
         // Live Hands-Free Voice HUD (Active wave meter, target cell indicator, phase badge & transcript)
         AnimatedVisibility(visible = voiceController.isVoiceModeActive || !voiceController.feedbackText.isNullOrBlank()) {
@@ -1153,6 +1637,7 @@ fun WeighingGridScreen(
                                     isBleConnected &&
                                     bleState.autoFillEnabled &&
                                     focusedCellIndex == globalIdx
+                                val cellPhoto = auditPhotosByRow[globalIdx]
                                 WeighingCellItem(
                                     indexNumber = globalIdx + 1,
                                     value = cells[globalIdx],
@@ -1161,13 +1646,39 @@ fun WeighingGridScreen(
                                     isBleLiveTarget = isLiveTarget,
                                     isBleStableReady = isLiveTarget && isBleStableReady,
                                     liveBlePreview = if (isLiveTarget && liveBleFormatted.isNotBlank()) liveBleFormatted else null,
+                                    hasAuditPhoto = cellPhoto != null,
+                                    onInspectPhoto = if (cellPhoto != null) {
+                                        { inspectingPhotoRowIndex = globalIdx }
+                                    } else {
+                                        null
+                                    },
                                     accentColor = accentColor,
                                     focusRequester = focusRequesters[localIdx],
-                                    onFocused = { focusedCellIndex = globalIdx },
+                                    onFocused = {
+                                        focusedCellIndex = globalIdx
+                                        cameraController.notifyActivity()
+                                    },
                                     onValueChange = { raw ->
-                                        cells[globalIdx] = WeighingCalculator.sanitizeDecimalText(raw)
+                                        cameraController.wakeUp()
+                                        val sanitized = WeighingCalculator.sanitizeDecimalText(raw)
+                                        cells[globalIdx] = sanitized
+                                        if (sanitized.isBlank() && cellPhoto != null) {
+                                            onDeleteAuditPhotoForCell(ticketScopeId, globalIdx)
+                                        }
                                     },
                                     onNext = {
+                                        // Mode 1 (MANUAL): Keyboard Enter/Next/Done captures silent photo before moving focus
+                                        val parsedKg = WeighingCalculator.parseWeightInput(cells[globalIdx])
+                                        if (parsedKg > 0.0) {
+                                            onWeightCaptured(
+                                                weight = parsedKg,
+                                                source = AuditCaptureSource.MANUAL.id,
+                                                rowId = "${ticketScopeId}_r$globalIdx",
+                                                rowIndex = globalIdx
+                                            )
+                                        } else if (cellPhoto != null) {
+                                            onDeleteAuditPhotoForCell(ticketScopeId, globalIdx)
+                                        }
                                         val nextLocal = localIdx + 1
                                         if (nextLocal < 30) {
                                             focusRequesters[nextLocal].requestFocus()
@@ -1244,6 +1755,94 @@ fun WeighingGridScreen(
         }
 
         Spacer(Modifier.height(16.dp))
+        }
+
+        // Draggable, Anti-Keyboard Floating Rear Camera Preview Overlay (hidden when Admin locks Employee camera)
+        if (!isEmployeeCameraLocked) {
+            FloatingAuditCameraOverlay(
+                cameraState = cameraUiState,
+                hasCameraPermission = hasCameraPermission,
+                allowTurnOff = allowCameraTurnOff,
+                onAttachPreviewView = { view -> cameraController.attachPreviewView(view) },
+                onTapToFocus = { x, y, w, h -> cameraController.tapToFocus(x, y, w, h) },
+                onWakeUp = { cameraController.wakeUp() },
+                onSetMode = { requestedMode ->
+                    val safeMode = if (!allowCameraTurnOff && requestedMode == FloatingCameraMode.OFF) {
+                        FloatingCameraMode.HIDDEN_BACKGROUND
+                    } else {
+                        requestedMode
+                    }
+                    cameraController.setCameraMode(safeMode)
+                },
+                onRequestPermission = { cameraPermLauncher.launch(Manifest.permission.CAMERA) }
+            )
+        }
+    }
+
+    if (showOcrSettingsDialog) {
+        OcrWeighSettingsDialog(
+            config = ocrWeighConfig,
+            onSave = { updated ->
+                onUpdateOcrWeighConfig { updated }
+                showOcrSettingsDialog = false
+            },
+            onDismiss = { showOcrSettingsDialog = false }
+        )
+    }
+
+    if (showLcdCalibrationDialog) {
+        LcdCalibrationRoiDialog(
+            cameraState = cameraUiState,
+            initialRoi = ocrWeighConfig.lockedRoiRect,
+            initialZoomRatio = ocrWeighConfig.cameraZoomRatio,
+            initialContrastBoost = ocrWeighConfig.lcdContrastBoostEnabled,
+            visionVerifyState = ocrVisionVerifyState,
+            onAttachCalibrationPreview = { view -> cameraController.attachCalibrationPreviewView(view) },
+            onPreviewZoomChange = { zoom -> cameraController.setZoomRatio(zoom) },
+            onRequestGeminiCheck = {
+                coroutineScope.launch {
+                    cameraController.wakeUp()
+                    val bmp = cameraController.captureBitmapForVisionVerify() ?: return@launch
+                    val recentRaw = lastRawOcrText?.takeIf {
+                        SystemClock.elapsedRealtime() - lastRawOcrTimestampMs <= 12_000L
+                    }
+                    onVerifyWithGeminiVision(
+                        bmp,
+                        selectedCommodity?.id,
+                        selectedCommodity?.name,
+                        recentRaw
+                    ) { verifiedKg ->
+                        latestSmoothedOcrKg = verifiedKg
+                    }
+                }
+            },
+            onSaveCalibration = { roi, zoom, contrastBoost ->
+                onSaveOcrCalibration(roi, zoom, contrastBoost)
+                cameraController.setZoomRatio(zoom)
+                showLcdCalibrationDialog = false
+            },
+            onDismiss = {
+                cameraController.setZoomRatio(ocrWeighConfig.cameraZoomRatio)
+                showLcdCalibrationDialog = false
+            }
+        )
+    }
+
+    val inspectRow = inspectingPhotoRowIndex
+    if (inspectRow != null) {
+        val sortedPhotos = remember(auditPhotosByRow) {
+            auditPhotosByRow.values.sortedBy { it.rowIndex }
+        }
+        val initialIdx = sortedPhotos.indexOfFirst { it.rowIndex == inspectRow }.coerceAtLeast(0)
+        if (sortedPhotos.isNotEmpty()) {
+            AuditPhotoLightboxDialog(
+                photos = sortedPhotos,
+                initialIndex = initialIdx,
+                onDismiss = { inspectingPhotoRowIndex = null }
+            )
+        } else {
+            inspectingPhotoRowIndex = null
+        }
     }
 
     if (showBleAutoSetupWizard) {
@@ -1365,6 +1964,8 @@ private fun WeighingCellItem(
     isBleLiveTarget: Boolean = false,
     isBleStableReady: Boolean = false,
     liveBlePreview: String? = null,
+    hasAuditPhoto: Boolean = false,
+    onInspectPhoto: (() -> Unit)? = null,
     accentColor: androidx.compose.ui.graphics.Color,
     focusRequester: FocusRequester,
     onFocused: () -> Unit,
@@ -1411,11 +2012,34 @@ private fun WeighingCellItem(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "#$indexNumber",
-                    style = NumericTypography.badgeValue,
-                    color = if (isBleStableReady) palette.emeraldBright else if (isBleLiveTarget) palette.amberBright else if (isFocused) accentColor else palette.textMuted
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Text(
+                        text = "#$indexNumber",
+                        style = NumericTypography.badgeValue,
+                        color = if (isBleStableReady) palette.emeraldBright else if (isBleLiveTarget) palette.amberBright else if (isFocused) accentColor else palette.textMuted
+                    )
+                    if (hasAuditPhoto && onInspectPhoto != null) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(palette.tealContainer.copy(alpha = 0.75f))
+                                .clickable(onClick = onInspectPhoto)
+                                .padding(horizontal = 3.dp, vertical = 1.dp)
+                                .testTag("cell_photo_badge_$indexNumber"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Default.CameraAlt,
+                                contentDescription = "Lihat Foto Bukti #$indexNumber",
+                                tint = palette.tealBright,
+                                modifier = Modifier.size(11.dp)
+                            )
+                        }
+                    }
+                }
                 when {
                     isBleStableReady -> {
                         Text(
@@ -1454,7 +2078,10 @@ private fun WeighingCellItem(
                     keyboardType = KeyboardType.Decimal,
                     imeAction = ImeAction.Next
                 ),
-                keyboardActions = KeyboardActions(onNext = { onNext() }),
+                keyboardActions = KeyboardActions(
+                    onNext = { onNext() },
+                    onDone = { onNext() }
+                ),
                 modifier = Modifier
                     .fillMaxWidth()
                     .focusRequester(focusRequester)

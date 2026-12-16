@@ -131,6 +131,13 @@ fun EmployeeShellScreen(
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
     val statusMsg by viewModel.statusMessage.collectAsStateWithLifecycle()
     val bleState by viewModel.bleUiState.collectAsStateWithLifecycle()
+    val ocrWeighConfig by viewModel.ocrWeighConfig.collectAsStateWithLifecycle()
+    val ocrLearningProfile by viewModel.ocrLearningProfile.collectAsStateWithLifecycle()
+    val ocrVisionVerifyState by viewModel.ocrVisionVerifyState.collectAsStateWithLifecycle()
+    val workspaceCameraPolicy by viewModel.workspaceCameraPolicy.collectAsStateWithLifecycle()
+    val globalOcrExemplars by viewModel.globalOcrExemplars.collectAsStateWithLifecycle()
+    val globalOcrStats by viewModel.globalOcrStats.collectAsStateWithLifecycle()
+    val autoLearnedEmployeeRoi by viewModel.autoLearnedEmployeeRoi.collectAsStateWithLifecycle()
 
     val updateRequired = remember(appUpdateConfig) {
         appUpdateConfig.isUpdateRequired(BuildConfig.VERSION_CODE)
@@ -360,6 +367,15 @@ fun EmployeeShellScreen(
                         when (selectedTab) {
                             0 -> {
                                 val activeEdit = editingTicket?.takeIf { it.mode == NotaMode.NOTA_30 }
+                                val scopeId = activeEdit?.id?.takeIf { it.isNotBlank() } ?: "DRAFT_${NotaMode.NOTA_30.name}"
+                                val auditPhotosByRow by remember(scopeId) {
+                                    viewModel.observeAuditPhotosForScope(scopeId)
+                                }.collectAsStateWithLifecycle(initialValue = emptyMap())
+                                LaunchedEffect(activeEdit?.id) {
+                                    activeEdit?.id?.takeIf { it.isNotBlank() }?.let { id ->
+                                        viewModel.loadAuditPhotosForTicket(id)
+                                    }
+                                }
                                 WeighingGridScreen(
                                     mode = NotaMode.NOTA_30,
                                     commodities = commodities,
@@ -398,6 +414,46 @@ fun EmployeeShellScreen(
                                     onSetAutoWeighTolerance = { viewModel.setAutoWeighTolerance(it) },
                                     onSetAutoWeighZeroReset = { viewModel.setAutoWeighZeroReset(it) },
                                     onResetAutoWeighCycle = { viewModel.resetAutoWeighCycle() },
+                                    auditPhotosByRow = auditPhotosByRow,
+                                    onSaveAuditPhoto = { ticketScope, rowIdx, rowId, weightKg, source, bytes ->
+                                        viewModel.saveCapturedAuditPhoto(ticketScope, rowIdx, rowId, weightKg, source, bytes)
+                                    },
+                                    onDeleteAuditPhotoForCell = { ticketScope, rowIdx ->
+                                        viewModel.deleteAuditPhotoForCell(ticketScope, rowIdx)
+                                    },
+                                    ocrWeighConfig = ocrWeighConfig,
+                                    onSetOcrWeighMode = { viewModel.setOcrWeighMode(it) },
+                                    onUpdateOcrWeighConfig = { viewModel.updateOcrWeighConfig(it) },
+                                    ocrLearningProfile = ocrLearningProfile,
+                                    ocrVisionVerifyState = ocrVisionVerifyState,
+                                    isEmployeeMode = true,
+                                    workspaceCameraPolicy = workspaceCameraPolicy,
+                                    globalOcrExemplars = globalOcrExemplars,
+                                    globalOcrStats = globalOcrStats,
+                                    autoLearnedEmployeeRoi = autoLearnedEmployeeRoi,
+                                    onSaveOcrCalibration = { roi, zoom, contrast ->
+                                        viewModel.saveOcrCalibration(roi, zoom, contrast)
+                                    },
+                                    onRecordSilentOcrLearning = { commId, weightKg, rawOcr, commName ->
+                                        viewModel.recordSilentOcrLearning(commId, weightKg, rawOcr, commName)
+                                    },
+                                    onContributeVisualExemplar = { weightKg, rawOcr, commName, source, hashHex, cropBase64 ->
+                                        viewModel.contributeGlobalVisualExemplar(
+                                            weightKg = weightKg,
+                                            rawOcrText = rawOcr,
+                                            commodityName = commName,
+                                            captureSource = source,
+                                            visualHashHex = hashHex,
+                                            lcdCropWebpBase64 = cropBase64
+                                        )
+                                    },
+                                    onObserveEmployeeAutoRoi = { box, confirmedKg, detectedKg ->
+                                        viewModel.observeEmployeeAutoRoiCapture(box, confirmedKg, detectedKg)
+                                    },
+                                    onVerifyWithGeminiVision = { bmp, commId, commName, rawOcr, onVerified ->
+                                        viewModel.verifyScaleDisplayWithGeminiVision(bmp, commId, commName, rawOcr, onVerified)
+                                    },
+                                    onClearOcrVisionVerifyState = { viewModel.clearOcrVisionVerifyState() },
                                     onSubmit = { depositor, comm, weights ->
                                         viewModel.submitEmployeePendingTicket(
                                             editingTicketId = activeEdit?.id,
@@ -415,6 +471,15 @@ fun EmployeeShellScreen(
                             }
                             1 -> {
                                 val activeEdit = editingTicket?.takeIf { it.mode == NotaMode.NOTA_300 }
+                                val scopeId = activeEdit?.id?.takeIf { it.isNotBlank() } ?: "DRAFT_${NotaMode.NOTA_300.name}"
+                                val auditPhotosByRow by remember(scopeId) {
+                                    viewModel.observeAuditPhotosForScope(scopeId)
+                                }.collectAsStateWithLifecycle(initialValue = emptyMap())
+                                LaunchedEffect(activeEdit?.id) {
+                                    activeEdit?.id?.takeIf { it.isNotBlank() }?.let { id ->
+                                        viewModel.loadAuditPhotosForTicket(id)
+                                    }
+                                }
                                 WeighingGridScreen(
                                     mode = NotaMode.NOTA_300,
                                     commodities = commodities,
@@ -453,6 +518,46 @@ fun EmployeeShellScreen(
                                     onSetAutoWeighTolerance = { viewModel.setAutoWeighTolerance(it) },
                                     onSetAutoWeighZeroReset = { viewModel.setAutoWeighZeroReset(it) },
                                     onResetAutoWeighCycle = { viewModel.resetAutoWeighCycle() },
+                                    auditPhotosByRow = auditPhotosByRow,
+                                    onSaveAuditPhoto = { ticketScope, rowIdx, rowId, weightKg, source, bytes ->
+                                        viewModel.saveCapturedAuditPhoto(ticketScope, rowIdx, rowId, weightKg, source, bytes)
+                                    },
+                                    onDeleteAuditPhotoForCell = { ticketScope, rowIdx ->
+                                        viewModel.deleteAuditPhotoForCell(ticketScope, rowIdx)
+                                    },
+                                    ocrWeighConfig = ocrWeighConfig,
+                                    onSetOcrWeighMode = { viewModel.setOcrWeighMode(it) },
+                                    onUpdateOcrWeighConfig = { viewModel.updateOcrWeighConfig(it) },
+                                    ocrLearningProfile = ocrLearningProfile,
+                                    ocrVisionVerifyState = ocrVisionVerifyState,
+                                    isEmployeeMode = true,
+                                    workspaceCameraPolicy = workspaceCameraPolicy,
+                                    globalOcrExemplars = globalOcrExemplars,
+                                    globalOcrStats = globalOcrStats,
+                                    autoLearnedEmployeeRoi = autoLearnedEmployeeRoi,
+                                    onSaveOcrCalibration = { roi, zoom, contrast ->
+                                        viewModel.saveOcrCalibration(roi, zoom, contrast)
+                                    },
+                                    onRecordSilentOcrLearning = { commId, weightKg, rawOcr, commName ->
+                                        viewModel.recordSilentOcrLearning(commId, weightKg, rawOcr, commName)
+                                    },
+                                    onContributeVisualExemplar = { weightKg, rawOcr, commName, source, hashHex, cropBase64 ->
+                                        viewModel.contributeGlobalVisualExemplar(
+                                            weightKg = weightKg,
+                                            rawOcrText = rawOcr,
+                                            commodityName = commName,
+                                            captureSource = source,
+                                            visualHashHex = hashHex,
+                                            lcdCropWebpBase64 = cropBase64
+                                        )
+                                    },
+                                    onObserveEmployeeAutoRoi = { box, confirmedKg, detectedKg ->
+                                        viewModel.observeEmployeeAutoRoiCapture(box, confirmedKg, detectedKg)
+                                    },
+                                    onVerifyWithGeminiVision = { bmp, commId, commName, rawOcr, onVerified ->
+                                        viewModel.verifyScaleDisplayWithGeminiVision(bmp, commId, commName, rawOcr, onVerified)
+                                    },
+                                    onClearOcrVisionVerifyState = { viewModel.clearOcrVisionVerifyState() },
                                     onSubmit = { depositor, comm, weights ->
                                         viewModel.submitEmployeePendingTicket(
                                             editingTicketId = activeEdit?.id,

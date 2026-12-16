@@ -46,6 +46,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -60,9 +61,12 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.example.data.export.BackupExportManager
 import com.example.domain.ApprovedTicket
+import com.example.domain.AuditPhotoRecord
 import com.example.domain.Commodity
 import com.example.domain.NotaMode
 import com.example.domain.WeighingCalculator
+import com.example.ui.components.AuditPhotoLightboxDialog
+import com.example.ui.components.TicketAuditPhotoGalleryCard
 import com.example.ui.components.bringIntoViewOnFocus
 import com.example.ui.theme.LocalIndustrialPalette
 import com.example.ui.theme.NumericTypography
@@ -89,6 +93,9 @@ fun AdminApprovalScreen(
     draft: ApprovalDraftInput,
     workspaceName: String,
     isBusy: Boolean,
+    isBackingUpPhotosDrive: Boolean = false,
+    onLoadAuditPhotos: suspend (String) -> List<AuditPhotoRecord> = { emptyList() },
+    onBackupPhotosToDrive: (ticketId: String, depositorName: String) -> Unit = { _, _ -> },
     onBack: () -> Unit,
     onApprove: (
         sackTareKg: Double,
@@ -115,6 +122,22 @@ fun AdminApprovalScreen(
     var impurityKgInput by remember(draft) { mutableStateOf("") } // Optional — empty means 0.0 kg
     var adminNote by remember(draft) { mutableStateOf("") }
     var approvedResult by remember(draft) { mutableStateOf<ApprovedTicket?>(null) }
+
+    var auditPhotos by remember(draft) { mutableStateOf<List<AuditPhotoRecord>>(emptyList()) }
+    var isLoadingAuditPhotos by remember(draft) { mutableStateOf(true) }
+    var lightboxInitialIndex by remember { mutableStateOf<Int?>(null) }
+
+    val activePhotoTicketId = approvedResult?.id
+        ?: draft.pendingTicketId?.takeIf { it.isNotBlank() }
+        ?: "DRAFT_${draft.mode.name}"
+
+    LaunchedEffect(activePhotoTicketId, isBackingUpPhotosDrive) {
+        if (!isBackingUpPhotosDrive) {
+            isLoadingAuditPhotos = true
+            auditPhotos = onLoadAuditPhotos(activePhotoTicketId)
+            isLoadingAuditPhotos = false
+        }
+    }
 
     val sackTareKg by remember { derivedStateOf { WeighingCalculator.parseWeightInput(sackTareInput) } }
     val moistureKg by remember { derivedStateOf { WeighingCalculator.parseWeightInput(moistureKgInput) } }
@@ -199,6 +222,16 @@ fun AdminApprovalScreen(
                             color = palette.emeraldBright
                         )
                     }
+                }
+
+                if (isLoadingAuditPhotos || auditPhotos.isNotEmpty()) {
+                    TicketAuditPhotoGalleryCard(
+                        photos = auditPhotos,
+                        isLoading = isLoadingAuditPhotos,
+                        isBackingUpDrive = isBackingUpPhotosDrive,
+                        onBackupToDrive = { onBackupPhotosToDrive(done.id, done.depositorName) },
+                        onOpenLightbox = { idx -> lightboxInitialIndex = idx }
+                    )
                 }
 
                 Button(
@@ -320,6 +353,17 @@ fun AdminApprovalScreen(
                         }
                     }
                 }
+            }
+
+            // 2b. Audit Photo Evidence Gallery (from Employee or Admin Smart Floating Camera)
+            if (isLoadingAuditPhotos || auditPhotos.isNotEmpty()) {
+                TicketAuditPhotoGalleryCard(
+                    photos = auditPhotos,
+                    isLoading = isLoadingAuditPhotos,
+                    isBackingUpDrive = isBackingUpPhotosDrive,
+                    onBackupToDrive = { onBackupPhotosToDrive(activePhotoTicketId, draft.depositorName) },
+                    onOpenLightbox = { idx -> lightboxInitialIndex = idx }
+                )
             }
 
             // 3. Deduction Inputs (Decimal kg only — Moisture & Impurity are OPTIONAL, NO %)
@@ -473,6 +517,14 @@ fun AdminApprovalScreen(
 
             Spacer(Modifier.height(16.dp))
         }
+    }
+
+    lightboxInitialIndex?.let { idx ->
+        AuditPhotoLightboxDialog(
+            photos = auditPhotos,
+            initialIndex = idx,
+            onDismiss = { lightboxInitialIndex = null }
+        )
     }
 }
 

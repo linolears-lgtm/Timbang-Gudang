@@ -130,6 +130,7 @@ fun AdminShellScreen(
     val lanPeers by viewModel.lanPeers.collectAsStateWithLifecycle()
     val isScanningLan by viewModel.isScanningLan.collectAsStateWithLifecycle()
     val adminAlerts by viewModel.adminAlerts.collectAsStateWithLifecycle()
+    val adminTargetSelection by viewModel.adminTargetSelection.collectAsStateWithLifecycle()
     val pendingSharedInvoice by viewModel.pendingSharedInvoice.collectAsStateWithLifecycle()
     val stockMeta by viewModel.stockMeta.collectAsStateWithLifecycle()
     val stockItems by viewModel.stockItems.collectAsStateWithLifecycle()
@@ -140,6 +141,14 @@ fun AdminShellScreen(
     val isSyncingSheets by viewModel.isSyncingSheets.collectAsStateWithLifecycle()
     val statusMsg by viewModel.statusMessage.collectAsStateWithLifecycle()
     val bleState by viewModel.bleUiState.collectAsStateWithLifecycle()
+    val ocrWeighConfig by viewModel.ocrWeighConfig.collectAsStateWithLifecycle()
+    val ocrLearningProfile by viewModel.ocrLearningProfile.collectAsStateWithLifecycle()
+    val ocrVisionVerifyState by viewModel.ocrVisionVerifyState.collectAsStateWithLifecycle()
+    val workspaceCameraPolicy by viewModel.workspaceCameraPolicy.collectAsStateWithLifecycle()
+    val globalOcrExemplars by viewModel.globalOcrExemplars.collectAsStateWithLifecycle()
+    val globalOcrStats by viewModel.globalOcrStats.collectAsStateWithLifecycle()
+    val autoLearnedEmployeeRoi by viewModel.autoLearnedEmployeeRoi.collectAsStateWithLifecycle()
+    val isBackingUpPhotosDrive by viewModel.isBackingUpPhotosDrive.collectAsStateWithLifecycle()
 
     var selectedTab by remember { mutableIntStateOf(0) }
     var activeApprovalDraft by remember { mutableStateOf<ApprovalDraftInput?>(null) }
@@ -172,6 +181,11 @@ fun AdminShellScreen(
             draft = draft,
             workspaceName = workspace?.workspaceName ?: session.workspaceName,
             isBusy = isBusy,
+            isBackingUpPhotosDrive = isBackingUpPhotosDrive,
+            onLoadAuditPhotos = { ticketId -> viewModel.loadAuditPhotosForTicket(ticketId) },
+            onBackupPhotosToDrive = { ticketId, depositor ->
+                viewModel.triggerDrivePhotoBackupForTicket(ticketId, depositor)
+            },
             onBack = { activeApprovalDraft = null },
             onApprove = { sackTare, moisture, impurity, note, onComplete ->
                 viewModel.approveTicket(
@@ -236,6 +250,10 @@ fun AdminShellScreen(
                     .consumeWindowInsets(pad)
                     .imePadding()
             ) {
+                val scopeId = "DRAFT_${mode.name}"
+                val auditPhotosByRow by remember(scopeId) {
+                    viewModel.observeAuditPhotosForScope(scopeId)
+                }.collectAsStateWithLifecycle(initialValue = emptyMap())
                 WeighingGridScreen(
                     mode = mode,
                     commodities = commodities,
@@ -270,8 +288,48 @@ fun AdminShellScreen(
                     onSetAutoWeighTolerance = { viewModel.setAutoWeighTolerance(it) },
                     onSetAutoWeighZeroReset = { viewModel.setAutoWeighZeroReset(it) },
                     onResetAutoWeighCycle = { viewModel.resetAutoWeighCycle() },
+                    auditPhotosByRow = auditPhotosByRow,
+                    onSaveAuditPhoto = { ticketScope, rowIdx, rowId, weightKg, source, bytes ->
+                        viewModel.saveCapturedAuditPhoto(ticketScope, rowIdx, rowId, weightKg, source, bytes)
+                    },
+                    onDeleteAuditPhotoForCell = { ticketScope, rowIdx ->
+                        viewModel.deleteAuditPhotoForCell(ticketScope, rowIdx)
+                    },
+                    ocrWeighConfig = ocrWeighConfig,
+                    onSetOcrWeighMode = { viewModel.setOcrWeighMode(it) },
+                    onUpdateOcrWeighConfig = { viewModel.updateOcrWeighConfig(it) },
+                    ocrLearningProfile = ocrLearningProfile,
+                    ocrVisionVerifyState = ocrVisionVerifyState,
+                    isEmployeeMode = false,
+                    workspaceCameraPolicy = workspaceCameraPolicy,
+                    globalOcrExemplars = globalOcrExemplars,
+                    globalOcrStats = globalOcrStats,
+                    autoLearnedEmployeeRoi = autoLearnedEmployeeRoi,
+                    onSaveOcrCalibration = { roi, zoom, contrast ->
+                        viewModel.saveOcrCalibration(roi, zoom, contrast)
+                    },
+                    onRecordSilentOcrLearning = { commId, weightKg, rawOcr, commName ->
+                        viewModel.recordSilentOcrLearning(commId, weightKg, rawOcr, commName)
+                    },
+                    onContributeVisualExemplar = { weightKg, rawOcr, commName, source, hashHex, cropBase64 ->
+                        viewModel.contributeGlobalVisualExemplar(
+                            weightKg = weightKg,
+                            rawOcrText = rawOcr,
+                            commodityName = commName,
+                            captureSource = source,
+                            visualHashHex = hashHex,
+                            lcdCropWebpBase64 = cropBase64
+                        )
+                    },
+                    onObserveEmployeeAutoRoi = { box, confirmedKg, detectedKg ->
+                        viewModel.observeEmployeeAutoRoiCapture(box, confirmedKg, detectedKg)
+                    },
+                    onVerifyWithGeminiVision = { bmp, commId, commName, rawOcr, onVerified ->
+                        viewModel.verifyScaleDisplayWithGeminiVision(bmp, commId, commName, rawOcr, onVerified)
+                    },
+                    onClearOcrVisionVerifyState = { viewModel.clearOcrVisionVerifyState() },
                     onSubmit = { depositor, comm, weights ->
-                        viewModel.clearDraft(mode)
+                        viewModel.clearDraft(mode, deleteAuditPhotos = false)
                         val adminName = Firebase.auth.currentUser?.displayName ?: "Admin"
                         adminWeighingMode = null
                         activeApprovalDraft = ApprovalDraftInput(
@@ -520,7 +578,12 @@ fun AdminShellScreen(
                         2 -> AdminBigHistoryScreen(
                             tickets = approvedHistory,
                             commodities = commodities,
-                            workspaceName = workspace?.workspaceName ?: session.workspaceName
+                            workspaceName = workspace?.workspaceName ?: session.workspaceName,
+                            isBackingUpPhotosDrive = isBackingUpPhotosDrive,
+                            onLoadAuditPhotos = { ticketId -> viewModel.loadAuditPhotosForTicket(ticketId) },
+                            onBackupPhotosToDrive = { ticketId, depositor ->
+                                viewModel.triggerDrivePhotoBackupForTicket(ticketId, depositor)
+                            }
                         )
                         3 -> AdminCommoditiesScreen(
                             commodities = commodities,
@@ -534,8 +597,10 @@ fun AdminShellScreen(
                             isScanning = isScanningLan,
                             sentAlerts = adminAlerts,
                             isBusy = isBusy,
+                            targetSelection = adminTargetSelection,
+                            onUpdateTargetSelection = { sel -> viewModel.updateAdminTargetSelection(sel) },
                             onScanLan = { viewModel.rescanLan() },
-                            onSendAlert = { target, msg -> viewModel.sendInterruptAlert(target, msg) },
+                            onSendAlert = { selection, msg -> viewModel.sendInterruptAlert(selection, msg) },
                             onPickInvoiceImageUri = { uri -> viewModel.onSharedInvoiceUriReceived(uri) }
                         )
                         5 -> AdminTeamAndDataScreen(
@@ -543,12 +608,20 @@ fun AdminShellScreen(
                             session = session,
                             pairedDevices = pairedDevices,
                             appUpdateConfig = appUpdateConfig,
+                            workspaceCameraPolicy = workspaceCameraPolicy,
+                            globalOcrStats = globalOcrStats,
                             approvedCount = approvedHistory.size,
                             isSyncingSheets = isSyncingSheets,
                             isBusy = isBusy,
                             onUpdatePinAndName = { pin, wsName -> viewModel.updateTeamPin(pin, wsName) },
                             onRevokeDevice = { uid -> viewModel.revokeDevice(uid) },
                             onRemoveDevice = { uid -> viewModel.removeDevice(uid) },
+                            onUpdateCameraPolicy = { allowEmployeeControl, contributeGlobal ->
+                                viewModel.updateWorkspaceCameraPolicy(
+                                    allowEmployeeCameraControl = allowEmployeeControl,
+                                    globalOcrContributeEnabled = contributeGlobal
+                                )
+                            },
                             onPushAppUpdate = { track, url, notes ->
                                 viewModel.pushAppUpdateToEmployees(track, url, notes)
                             },
@@ -575,12 +648,14 @@ fun AdminShellScreen(
             pairedDevices = pairedDevices,
             lanPeers = lanPeers,
             isSending = isBusy,
+            targetSelection = adminTargetSelection,
+            onUpdateTargetSelection = { sel -> viewModel.updateAdminTargetSelection(sel) },
             onRetryExtraction = { viewModel.retrySharedInvoiceExtraction() },
             onExtractOfflineOcr = { viewModel.runOfflineOcrExtraction() },
             onDismiss = { viewModel.dismissSharedInvoice() },
-            onForward = { target, invNo, recipient, note, items ->
+            onForward = { selection, invNo, recipient, note, items ->
                 viewModel.forwardInvoiceOrder(
-                    targetEmployeeUidOrAll = target,
+                    selection = selection,
                     invoiceNumber = invNo,
                     recipientName = recipient,
                     noteMessage = note,

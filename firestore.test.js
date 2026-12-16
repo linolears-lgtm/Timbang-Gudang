@@ -501,5 +501,371 @@ test("StockOverrides (Admin-only), AppUpdate push config, and Employee live app 
   await assertFails(empDb.collection("workspaces").doc(ADMIN_UID).collection("config").doc("appUpdate").get());
 });
 
+test("AuditPhotos: active employee and admin can upload, rebind, list scoped, and delete; strangers and invalid payloads denied", async () => {
+  await seedWorkspaceAndActiveEmployee();
+  const now = new Date(Date.now() - 2000);
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+  const empDb = testEnv.authenticatedContext(EMP_UID).firestore();
+  const strangerDb = testEnv.authenticatedContext(OTHER_UID).firestore();
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+
+  const validEmpPhoto = {
+    adminUid: ADMIN_UID,
+    employeeUid: EMP_UID,
+    ticketId: "ticket_pending_01",
+    rowIndex: 0,
+    rowId: "NOTA_30_r0",
+    weightKg: 64.5,
+    captureSource: "BLE_CYCLE",
+    webpBase64: "UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA",
+    fileSizeBytes: 32500,
+    capturedAt: now,
+    updatedAt: now,
+  };
+
+  // Unauthenticated & stranger denied
+  await assertFails(
+    unauthDb.collection("workspaces").doc(ADMIN_UID).collection("auditPhotos").doc("photo_01").set(validEmpPhoto)
+  );
+  await assertFails(
+    strangerDb.collection("workspaces").doc(ADMIN_UID).collection("auditPhotos").doc("photo_01").set({
+      ...validEmpPhoto,
+      employeeUid: OTHER_UID,
+    })
+  );
+
+  // Active employee creates own audit photo
+  await assertSucceeds(
+    empDb.collection("workspaces").doc(ADMIN_UID).collection("auditPhotos").doc("photo_01").set(validEmpPhoto)
+  );
+
+  // Invalid captureSource denied
+  await assertFails(
+    empDb.collection("workspaces").doc(ADMIN_UID).collection("auditPhotos").doc("photo_bad_src").set({
+      ...validEmpPhoto,
+      captureSource: "INVALID_SRC",
+    })
+  );
+
+  // Oversized base64 payload denied
+  await assertFails(
+    empDb.collection("workspaces").doc(ADMIN_UID).collection("auditPhotos").doc("photo_big").set({
+      ...validEmpPhoto,
+      webpBase64: "A".repeat(260001),
+    })
+  );
+
+  // Employee cannot impersonate another employeeUid
+  await assertFails(
+    empDb.collection("workspaces").doc(ADMIN_UID).collection("auditPhotos").doc("photo_spoof").set({
+      ...validEmpPhoto,
+      employeeUid: ADMIN_UID,
+    })
+  );
+
+  // Employee can rebind ticketId (partial update) and query own photos
+  await assertSucceeds(
+    empDb.collection("workspaces").doc(ADMIN_UID).collection("auditPhotos").doc("photo_01").update({
+      ticketId: "ticket_pending_02",
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+  await assertSucceeds(
+    empDb
+      .collection("workspaces")
+      .doc(ADMIN_UID)
+      .collection("auditPhotos")
+      .where("employeeUid", "==", EMP_UID)
+      .where("ticketId", "==", "ticket_pending_02")
+      .get()
+  );
+  // Employee unfiltered list denied
+  await assertFails(empDb.collection("workspaces").doc(ADMIN_UID).collection("auditPhotos").get());
+
+  // Admin can read, query by ticketId, rebind to approved ticket, and delete
+  await assertSucceeds(
+    adminDb
+      .collection("workspaces")
+      .doc(ADMIN_UID)
+      .collection("auditPhotos")
+      .where("ticketId", "==", "ticket_pending_02")
+      .get()
+  );
+  await assertSucceeds(
+    adminDb.collection("workspaces").doc(ADMIN_UID).collection("auditPhotos").doc("photo_01").update({
+      ticketId: "approved_ticket_01",
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+
+  // Admin can also create own OCR_CYCLE photo
+  await assertSucceeds(
+    adminDb.collection("workspaces").doc(ADMIN_UID).collection("auditPhotos").doc("photo_admin_01").set({
+      ...validEmpPhoto,
+      employeeUid: ADMIN_UID,
+      captureSource: "OCR_CYCLE",
+    })
+  );
+
+  // Employee cannot read or delete Admin's photo
+  await assertFails(
+    empDb.collection("workspaces").doc(ADMIN_UID).collection("auditPhotos").doc("photo_admin_01").get()
+  );
+  await assertFails(
+    empDb.collection("workspaces").doc(ADMIN_UID).collection("auditPhotos").doc("photo_admin_01").delete()
+  );
+
+  // Employee can delete own photo (overwrite / row delete) and Admin can delete any photo
+  await assertSucceeds(
+    empDb.collection("workspaces").doc(ADMIN_UID).collection("auditPhotos").doc("photo_01").delete()
+  );
+  await assertSucceeds(
+    adminDb.collection("workspaces").doc(ADMIN_UID).collection("auditPhotos").doc("photo_admin_01").delete()
+  );
+});
+
+test("OcrProfile: Admin and active Employee can read/update shared OCR profile; strangers, revoked, and invalid payloads denied", async () => {
+  await seedWorkspaceAndActiveEmployee();
+  const REVOKED_UID = "revoked_emp_001";
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    const now = new Date(Date.now() - 2000);
+    await db.collection("workspaces").doc(ADMIN_UID).collection("devices").doc(REVOKED_UID).set({
+      adminUid: ADMIN_UID,
+      employeeUid: REVOKED_UID,
+      employeeEmail: "revoked@gudang.id",
+      deviceLabel: "HP Dicabut",
+      pairingKey: PAIRING_KEY,
+      status: "revoked",
+      pinVersion: 1,
+      pairedAt: now,
+      updatedAt: now,
+    });
+  });
+
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+  const empDb = testEnv.authenticatedContext(EMP_UID).firestore();
+  const strangerDb = testEnv.authenticatedContext(OTHER_UID).firestore();
+  const revokedDb = testEnv.authenticatedContext(REVOKED_UID).firestore();
+
+  const validProfile = {
+    adminUid: ADMIN_UID,
+    updatedByUid: ADMIN_UID,
+    dominantDecimalPlaces: 2,
+    dominantStepIncrement: 0.05,
+    totalLearnedSamples: 24,
+    commodityPriorsJson: '{"padi":{"minKg":48.0,"maxKg":58.5,"medianKg":52.65,"p10Kg":50.0,"p90Kg":55.0,"sampleCount":24}}',
+    tokenCorrectionsJson: '{"526S":{"weightKg":52.65,"count":2,"updatedAtMillis":1700000000000}}',
+    charConfusionsJson: '{"S->5":2,"O->0":1}',
+    decimalVotesJson: '{"d2":24,"s0.05":24}',
+    updatedAt: new Date(Date.now() - 1000),
+  };
+
+  // Admin can create shared OCR profile
+  await assertSucceeds(
+    adminDb.collection("workspaces").doc(ADMIN_UID).collection("ocrProfile").doc("shared").set(validProfile)
+  );
+
+  // Active employee can read and update shared OCR profile with own updatedByUid
+  await assertSucceeds(
+    empDb.collection("workspaces").doc(ADMIN_UID).collection("ocrProfile").doc("shared").get()
+  );
+  await assertSucceeds(
+    empDb.collection("workspaces").doc(ADMIN_UID).collection("ocrProfile").doc("shared").set({
+      ...validProfile,
+      updatedByUid: EMP_UID,
+      totalLearnedSamples: 25,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Employee cannot spoof updatedByUid or adminUid
+  await assertFails(
+    empDb.collection("workspaces").doc(ADMIN_UID).collection("ocrProfile").doc("shared").set({
+      ...validProfile,
+      updatedByUid: ADMIN_UID,
+      updatedAt: new Date(Date.now() - 400),
+    })
+  );
+
+  // Oversized tokenCorrectionsJson or invalid decimalPlaces denied
+  await assertFails(
+    empDb.collection("workspaces").doc(ADMIN_UID).collection("ocrProfile").doc("shared").set({
+      ...validProfile,
+      updatedByUid: EMP_UID,
+      dominantDecimalPlaces: 5,
+    })
+  );
+  await assertFails(
+    empDb.collection("workspaces").doc(ADMIN_UID).collection("ocrProfile").doc("shared").set({
+      ...validProfile,
+      updatedByUid: EMP_UID,
+      tokenCorrectionsJson: "x".repeat(40001),
+    })
+  );
+
+  // Stranger and revoked employee cannot read or write
+  await assertFails(
+    strangerDb.collection("workspaces").doc(ADMIN_UID).collection("ocrProfile").doc("shared").get()
+  );
+  await assertFails(
+    revokedDb.collection("workspaces").doc(ADMIN_UID).collection("ocrProfile").doc("shared").get()
+  );
+  await assertFails(
+    strangerDb.collection("workspaces").doc(ADMIN_UID).collection("ocrProfile").doc("shared").set({
+      ...validProfile,
+      updatedByUid: OTHER_UID,
+    })
+  );
+
+  // Listing collection is denied
+  await assertFails(
+    adminDb.collection("workspaces").doc(ADMIN_UID).collection("ocrProfile").get()
+  );
+
+  // Employee cannot delete, Admin can delete
+  await assertFails(
+    empDb.collection("workspaces").doc(ADMIN_UID).collection("ocrProfile").doc("shared").delete()
+  );
+  await assertSucceeds(
+    adminDb.collection("workspaces").doc(ADMIN_UID).collection("ocrProfile").doc("shared").delete()
+  );
+});
+
+test("CameraPolicy: Admin controls employee camera permission and global OCR toggle; active Employee read-only; Stranger denied", async () => {
+  await seedWorkspaceAndActiveEmployee();
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+  const empDb = testEnv.authenticatedContext(EMP_UID).firestore();
+  const strangerDb = testEnv.authenticatedContext(OTHER_UID).firestore();
+
+  const policy = {
+    adminUid: ADMIN_UID,
+    allowEmployeeCameraControl: false,
+    globalOcrContributeEnabled: true,
+    updatedAt: new Date(Date.now() - 1000),
+  };
+
+  // Employee cannot create cameraPolicy
+  await assertFails(
+    empDb.collection("workspaces").doc(ADMIN_UID).collection("config").doc("cameraPolicy").set(policy)
+  );
+
+  // Admin can create and update cameraPolicy
+  await assertSucceeds(
+    adminDb.collection("workspaces").doc(ADMIN_UID).collection("config").doc("cameraPolicy").set(policy)
+  );
+  await assertSucceeds(
+    adminDb.collection("workspaces").doc(ADMIN_UID).collection("config").doc("cameraPolicy").set({
+      ...policy,
+      allowEmployeeCameraControl: true,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Active employee can read policy, cannot mutate or delete
+  await assertSucceeds(
+    empDb.collection("workspaces").doc(ADMIN_UID).collection("config").doc("cameraPolicy").get()
+  );
+  await assertFails(
+    empDb.collection("workspaces").doc(ADMIN_UID).collection("config").doc("cameraPolicy").update({
+      allowEmployeeCameraControl: false,
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+  await assertFails(
+    empDb.collection("workspaces").doc(ADMIN_UID).collection("config").doc("cameraPolicy").delete()
+  );
+
+  // Stranger cannot read
+  await assertFails(
+    strangerDb.collection("workspaces").doc(ADMIN_UID).collection("config").doc("cameraPolicy").get()
+  );
+});
+
+test("GlobalOcrShards & GlobalOcrExemplars: all signed-in users can read globally; writes strictly owner-scoped and schema-validated; unauth denied", async () => {
+  await seedWorkspaceAndActiveEmployee();
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+  const empDb = testEnv.authenticatedContext(EMP_UID).firestore();
+  const otherDb = testEnv.authenticatedContext(OTHER_UID).firestore();
+  const now = new Date(Date.now() - 1000);
+
+  const validShard = {
+    contributorUid: EMP_UID,
+    dominantDecimalPlaces: 2,
+    dominantStepIncrement: 0.05,
+    totalLearnedSamples: 12,
+    commodityPriorsJson: '{"padi":{"minKg":50.0,"maxKg":55.0,"medianKg":52.65,"p10Kg":51.0,"p90Kg":54.0,"sampleCount":12}}',
+    tokenCorrectionsJson: '{"526S":{"weightKg":52.65,"count":3,"updatedAtMillis":1700000000000}}',
+    charConfusionsJson: '{"S->5":3}',
+    decimalVotesJson: '{"d2":12,"s0.05":12}',
+    updatedAt: now,
+  };
+
+  // Unauthenticated reads/writes denied
+  await assertFails(unauthDb.collection("globalOcrShards").get());
+  await assertFails(unauthDb.collection("globalOcrExemplars").get());
+
+  // Employee writes own shard; Admin & other workspace users can read it
+  await assertSucceeds(empDb.collection("globalOcrShards").doc(EMP_UID).set(validShard));
+  await assertSucceeds(otherDb.collection("globalOcrShards").get());
+  await assertSucceeds(adminDb.collection("globalOcrShards").doc(EMP_UID).get());
+
+  // Other user cannot overwrite or delete Employee's shard (anti-poisoning)
+  await assertFails(
+    otherDb.collection("globalOcrShards").doc(EMP_UID).set({ ...validShard, contributorUid: OTHER_UID })
+  );
+  await assertFails(otherDb.collection("globalOcrShards").doc(EMP_UID).delete());
+
+  // Extra PII field rejected
+  await assertFails(
+    empDb.collection("globalOcrShards").doc(EMP_UID).set({ ...validShard, depositorName: "Pak Budi" })
+  );
+
+  // Visual LCD Exemplar: Employee creates own exemplar; all signed-in users can read
+  const validExemplar = {
+    exemplarId: "ex_emp_01",
+    contributorUid: EMP_UID,
+    weightKg: 52.65,
+    formattedWeight: "52.65",
+    rawOcrText: "52.6S",
+    commodityName: "Padi",
+    visualHashHex: "0123456789abcdef0123456789abcdef",
+    lcdCropWebpBase64: "UklGRhIAAABXRUJQVlA4TAYAAAAvAAAAAAfQ//73v/+BiOh/AAA=",
+    captureSource: "MANUAL",
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  await assertSucceeds(empDb.collection("globalOcrExemplars").doc("ex_emp_01").set(validExemplar));
+  await assertSucceeds(otherDb.collection("globalOcrExemplars").get());
+  await assertSucceeds(adminDb.collection("globalOcrExemplars").doc("ex_emp_01").get());
+
+  // Other user cannot tamper with or delete Employee's exemplar
+  await assertFails(
+    otherDb.collection("globalOcrExemplars").doc("ex_emp_01").set({ ...validExemplar, weightKg: 999.0 })
+  );
+  await assertFails(otherDb.collection("globalOcrExemplars").doc("ex_emp_01").delete());
+
+  // Invalid hash length or oversized crop rejected
+  await assertFails(
+    empDb.collection("globalOcrExemplars").doc("ex_emp_bad").set({
+      ...validExemplar,
+      exemplarId: "ex_emp_bad",
+      visualHashHex: "short",
+    })
+  );
+  await assertFails(
+    empDb.collection("globalOcrExemplars").doc("ex_emp_big").set({
+      ...validExemplar,
+      exemplarId: "ex_emp_big",
+      lcdCropWebpBase64: "A".repeat(16001),
+    })
+  );
+});
+
+
+
+
 
 

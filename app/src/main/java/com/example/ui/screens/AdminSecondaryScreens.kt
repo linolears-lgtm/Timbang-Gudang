@@ -47,6 +47,8 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.LockReset
 import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Search
@@ -75,6 +77,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -92,9 +95,12 @@ import com.example.BuildConfig
 import com.example.data.ai.getCurrentAppCheckDebugToken
 import com.example.data.ai.verifyAppCheckToken
 import com.example.data.export.BackupExportManager
+import com.example.domain.AdminTargetSelection
 import com.example.domain.AppUpdateConfig
 import com.example.domain.ApprovedTicket
+import com.example.domain.AuditPhotoRecord
 import com.example.domain.Commodity
+import com.example.domain.GlobalOcrStats
 import com.example.domain.LanAlert
 import com.example.domain.LanPeer
 import com.example.domain.NotaMode
@@ -102,9 +108,13 @@ import com.example.domain.PairedDevice
 import com.example.domain.PlayTestingTrack
 import com.example.domain.SessionConfig
 import com.example.domain.WeighingCalculator
+import com.example.domain.WorkspaceCameraPolicy
 import com.example.domain.WorkspaceInfo
+import com.example.ui.components.AdminRecipientMultiSelector
+import com.example.ui.components.AuditPhotoLightboxDialog
 import com.example.ui.components.DeleteAccountDangerCard
 import com.example.ui.components.NotificationOptimizationCard
+import com.example.ui.components.TicketAuditPhotoGalleryCard
 import com.example.ui.components.bringIntoViewOnFocus
 import com.example.ui.theme.LocalIndustrialPalette
 import com.example.ui.theme.NumericTypography
@@ -122,7 +132,10 @@ import java.util.Locale
 fun AdminBigHistoryScreen(
     tickets: List<ApprovedTicket>,
     commodities: List<Commodity>,
-    workspaceName: String
+    workspaceName: String,
+    isBackingUpPhotosDrive: Boolean = false,
+    onLoadAuditPhotos: suspend (String) -> List<AuditPhotoRecord> = { emptyList() },
+    onBackupPhotosToDrive: (ticketId: String, depositorName: String) -> Unit = { _, _ -> }
 ) {
     val palette = LocalIndustrialPalette.current
     val context = LocalContext.current
@@ -133,6 +146,21 @@ fun AdminBigHistoryScreen(
     var modeFilter by remember { mutableStateOf<NotaMode?>(null) }
     var commodityFilter by remember { mutableStateOf<String?>(null) }
     var detailTicket by remember { mutableStateOf<ApprovedTicket?>(null) }
+    var detailAuditPhotos by remember { mutableStateOf<List<AuditPhotoRecord>>(emptyList()) }
+    var isLoadingDetailPhotos by remember { mutableStateOf(false) }
+    var detailLightboxIndex by remember { mutableStateOf<Int?>(null) }
+
+    LaunchedEffect(detailTicket?.id, isBackingUpPhotosDrive) {
+        val t = detailTicket
+        if (t == null) {
+            detailAuditPhotos = emptyList()
+            isLoadingDetailPhotos = false
+        } else if (!isBackingUpPhotosDrive) {
+            isLoadingDetailPhotos = true
+            detailAuditPhotos = onLoadAuditPhotos(t.id)
+            isLoadingDetailPhotos = false
+        }
+    }
 
     val filtered = remember(tickets, searchQuery, dateFilter, modeFilter, commodityFilter) {
         val now = System.currentTimeMillis()
@@ -316,7 +344,10 @@ fun AdminBigHistoryScreen(
             containerColor = palette.surfaceMid,
             title = { Text("${t.depositorName} • ${t.commodityName}") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     Text("Tanggal: ${dateFmt.format(Date(t.approvedAtMillis))}", style = MaterialTheme.typography.bodySmall)
                     Text("Penimbang: ${t.weigherName} (${t.mode.label})", style = MaterialTheme.typography.bodySmall)
                     HorizontalDivider(color = palette.border)
@@ -330,6 +361,13 @@ fun AdminBigHistoryScreen(
                     if (t.adminNote.isNotBlank()) {
                         Text("Catatan: ${t.adminNote}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
+                    TicketAuditPhotoGalleryCard(
+                        photos = detailAuditPhotos,
+                        isLoading = isLoadingDetailPhotos,
+                        isBackingUpDrive = isBackingUpPhotosDrive,
+                        onBackupToDrive = { onBackupPhotosToDrive(t.id, t.depositorName) },
+                        onOpenLightbox = { idx -> detailLightboxIndex = idx }
+                    )
                 }
             },
             confirmButton = {
@@ -352,6 +390,14 @@ fun AdminBigHistoryScreen(
             dismissButton = {
                 TextButton(onClick = { detailTicket = null }) { Text("Tutup") }
             }
+        )
+    }
+
+    detailLightboxIndex?.let { idx ->
+        AuditPhotoLightboxDialog(
+            photos = detailAuditPhotos,
+            initialIndex = idx,
+            onDismiss = { detailLightboxIndex = null }
         )
     }
 }
@@ -549,14 +595,15 @@ fun AdminLanAlertScreen(
     isScanning: Boolean,
     sentAlerts: List<LanAlert>,
     isBusy: Boolean,
+    targetSelection: AdminTargetSelection = AdminTargetSelection(),
+    onUpdateTargetSelection: (AdminTargetSelection) -> Unit = {},
     onScanLan: () -> Unit,
-    onSendAlert: (targetEmployeeUidOrAll: String, message: String) -> Unit,
+    onSendAlert: (selection: AdminTargetSelection, message: String) -> Unit,
     onPickInvoiceImageUri: (Uri) -> Unit
 ) {
     val palette = LocalIndustrialPalette.current
     val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
 
-    var selectedTarget by remember { mutableStateOf("ALL") }
     var messageText by remember { mutableStateOf("") }
 
     val invoicePhotoPickerLauncher = rememberLauncherForActivityResult(
@@ -574,8 +621,12 @@ fun AdminLanAlertScreen(
         "Stop timbang, periksa karung!"
     )
 
-    val activePaired = remember(pairedDevices) { pairedDevices.filter { it.status == "active" } }
-    val peersByUid = remember(lanPeers) { lanPeers.associateBy { it.employeeUid } }
+    val recipientOptions = remember(pairedDevices, lanPeers) {
+        AdminTargetSelection.buildRecipientOptions(pairedDevices, lanPeers)
+    }
+    val effectiveTargetCount = remember(targetSelection, recipientOptions) {
+        targetSelection.effectiveTargetCount(recipientOptions)
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -685,41 +736,17 @@ fun AdminLanAlertScreen(
                         }
                     }
 
-                    // Target Selector Chips
-                    Text("PILIH TARGET PERANGKAT", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        FilterChip(
-                            selected = selectedTarget == "ALL",
-                            onClick = { selectedTarget = "ALL" },
-                            label = { Text("Semua Karyawan di LAN (${maxOf(lanPeers.size, activePaired.size)})") },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = palette.coralContainer,
-                                selectedLabelColor = palette.coralBright
-                            )
-                        )
-                        activePaired.forEach { dev ->
-                            val lanPeer = peersByUid[dev.employeeUid]
-                            FilterChip(
-                                selected = selectedTarget == dev.employeeUid,
-                                onClick = { selectedTarget = dev.employeeUid },
-                                label = {
-                                    Text(
-                                        if (lanPeer != null) "${dev.deviceLabel} • ${lanPeer.ipAddress}"
-                                        else "${dev.deviceLabel} (Cloud)"
-                                    )
-                                },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = palette.tealContainer,
-                                    selectedLabelColor = palette.tealBright
-                                )
-                            )
-                        }
-                    }
+                    // Multi-Select Target Selector Chips (All or 1+ specific employees)
+                    AdminRecipientMultiSelector(
+                        title = "PILIH TARGET PERANGKAT",
+                        options = recipientOptions,
+                        selection = targetSelection,
+                        onSelectionChange = onUpdateTargetSelection,
+                        allChipSelectedContainer = palette.coralContainer,
+                        allChipSelectedLabel = palette.coralBright,
+                        showLanIpInChip = true,
+                        testTagPrefix = "lan_target"
+                    )
 
                     // Detected LAN Peer Cards
                     if (lanPeers.isNotEmpty()) {
@@ -803,12 +830,17 @@ fun AdminLanAlertScreen(
                             .testTag("lan_alert_message_input")
                     )
 
+                    val sendButtonLabel = when {
+                        effectiveTargetCount == 0 -> "Pilih Karyawan Tujuan"
+                        targetSelection.selectAll -> "Kirim Peringatan ke Semua ($effectiveTargetCount)"
+                        else -> "Kirim Peringatan ke $effectiveTargetCount Karyawan"
+                    }
                     Button(
                         onClick = {
-                            onSendAlert(selectedTarget, messageText)
+                            onSendAlert(targetSelection, messageText)
                             messageText = ""
                         },
-                        enabled = !isBusy && messageText.isNotBlank(),
+                        enabled = !isBusy && messageText.isNotBlank() && effectiveTargetCount > 0,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(54.dp)
@@ -821,7 +853,7 @@ fun AdminLanAlertScreen(
                     ) {
                         Icon(Icons.Default.Campaign, contentDescription = "Kirim Peringatan")
                         Spacer(Modifier.width(10.dp))
-                        Text("Kirim Peringatan Layar", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        Text(sendButtonLabel, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -929,12 +961,15 @@ fun AdminTeamAndDataScreen(
     session: SessionConfig,
     pairedDevices: List<PairedDevice>,
     appUpdateConfig: AppUpdateConfig = AppUpdateConfig(),
+    workspaceCameraPolicy: WorkspaceCameraPolicy = WorkspaceCameraPolicy(),
+    globalOcrStats: GlobalOcrStats = GlobalOcrStats(),
     approvedCount: Int,
     isSyncingSheets: Boolean,
     isBusy: Boolean,
     onUpdatePinAndName: (newPin: String, workspaceName: String) -> Unit,
     onRevokeDevice: (String) -> Unit,
     onRemoveDevice: (String) -> Unit,
+    onUpdateCameraPolicy: (allowEmployeeCameraControl: Boolean?, globalOcrContributeEnabled: Boolean?) -> Unit = { _, _ -> },
     onPushAppUpdate: (testingTrack: PlayTestingTrack, playStoreUrl: String, releaseNotes: String) -> Unit = { _, _, _ -> },
     onToggleAutoSync: (Boolean) -> Unit,
     onManualSyncSheets: () -> Unit,
@@ -1136,6 +1171,175 @@ fun AdminTeamAndDataScreen(
                             }
                         }
                     }
+                }
+            }
+        }
+
+        // 2a. Admin Control: Employee Camera Policy & Global Cloud OCR Learning
+        Surface(
+            color = palette.surfaceLow,
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(1.dp, palette.teal)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Default.Psychology, contentDescription = null, tint = palette.tealBright)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Kamera Karyawan & Cloud OCR Global",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Kelola kontrol kamera tim & pembelajaran visual OCR kolektif",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                // Live Global Cloud OCR Stats Strip
+                Surface(
+                    color = palette.surfaceMid,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, palette.teal.copy(alpha = 0.55f))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "${globalOcrStats.totalGlobalSamples}",
+                                style = NumericTypography.totalWeight,
+                                color = palette.emeraldBright
+                            )
+                            Text(
+                                text = "Sampel Global",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "${globalOcrStats.exemplarCount}",
+                                style = NumericTypography.totalWeight,
+                                color = palette.tealBright
+                            )
+                            Text(
+                                text = "Foto Contoh LCD",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "${globalOcrStats.contributorCount}",
+                                style = NumericTypography.totalWeight,
+                                color = palette.amberBright
+                            )
+                            Text(
+                                text = "Kontributor",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = palette.border)
+
+                // Toggle 1: Employee Camera Visibility & Bidik LCD Control (Default: OFF = Locked Hidden Background)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.PhotoCamera,
+                            contentDescription = null,
+                            tint = if (workspaceCameraPolicy.allowEmployeeCameraControl) palette.amberBright else palette.emeraldBright,
+                            modifier = Modifier.padding(top = 2.dp).size(18.dp)
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "Izinkan Karyawan Lihat & Atur Bidik LCD",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = if (workspaceCameraPolicy.allowEmployeeCameraControl) {
+                                    "Aktif: Karyawan boleh tampilkan/sembunyikan pratinjau & atur kunci area LCD sendiri (tetap tidak bisa mematikan kamera)."
+                                } else {
+                                    "Bawaan Terkunci: Kamera Karyawan wajib aktif tersembunyi di latar belakang (tidak bisa dimatikan/dilihat), otomatis mengunci layar LCD dari hasil foto, dan tetap mengirim latihan ke Cloud OCR."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Switch(
+                        checked = workspaceCameraPolicy.allowEmployeeCameraControl,
+                        onCheckedChange = { allowed -> onUpdateCameraPolicy(allowed, null) },
+                        modifier = Modifier.testTag("admin_allow_employee_camera_switch")
+                    )
+                }
+
+                HorizontalDivider(color = palette.border)
+
+                // Toggle 2: Global Cloud OCR Contribution Opt-Out (Default: ON)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.CloudSync,
+                            contentDescription = null,
+                            tint = if (workspaceCameraPolicy.globalOcrContributeEnabled) palette.tealBright else palette.textMuted,
+                            modifier = Modifier.padding(top = 2.dp).size(18.dp)
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "Ikut Latih Model OCR Cloud Global",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "Mengirim potongan layar angka LCD + koreksi pola 7-segmen & nama komoditas secara anonim agar seluruh pengguna mendapat OCR lebih pintar. Nama penyetor, nota, dan harga tidak pernah dikirim.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Switch(
+                        checked = workspaceCameraPolicy.globalOcrContributeEnabled,
+                        onCheckedChange = { enabled -> onUpdateCameraPolicy(null, enabled) },
+                        modifier = Modifier.testTag("admin_global_ocr_contribute_switch")
+                    )
                 }
             }
         }

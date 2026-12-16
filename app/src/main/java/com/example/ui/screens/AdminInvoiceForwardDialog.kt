@@ -28,12 +28,9 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DocumentScanner
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -61,9 +58,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.data.ai.ExtractionSource
+import com.example.domain.AdminTargetSelection
 import com.example.domain.LanPeer
 import com.example.domain.OrderChecklistItem
 import com.example.domain.PairedDevice
+import com.example.ui.components.AdminRecipientMultiSelector
 import com.example.ui.components.bringIntoViewOnFocus
 import com.example.ui.theme.LocalIndustrialPalette
 import com.example.viewmodel.PendingSharedInvoiceState
@@ -82,11 +81,13 @@ fun AdminInvoiceForwardDialog(
     pairedDevices: List<PairedDevice>,
     lanPeers: List<LanPeer>,
     isSending: Boolean,
+    targetSelection: AdminTargetSelection = AdminTargetSelection(),
+    onUpdateTargetSelection: (AdminTargetSelection) -> Unit = {},
     onRetryExtraction: () -> Unit,
     onExtractOfflineOcr: () -> Unit,
     onDismiss: () -> Unit,
     onForward: (
-        targetEmployeeUidOrAll: String,
+        selection: AdminTargetSelection,
         invoiceNumber: String,
         recipientName: String,
         noteMessage: String,
@@ -94,10 +95,13 @@ fun AdminInvoiceForwardDialog(
     ) -> Unit
 ) {
     val palette = LocalIndustrialPalette.current
-    val activeDevices = remember(pairedDevices) { pairedDevices.filter { it.status == "active" } }
-    val onlineUids = remember(lanPeers) { lanPeers.map { it.employeeUid }.toSet() }
+    val recipientOptions = remember(pairedDevices, lanPeers) {
+        AdminTargetSelection.buildRecipientOptions(pairedDevices, lanPeers)
+    }
+    val effectiveTargetCount = remember(targetSelection, recipientOptions) {
+        targetSelection.effectiveTargetCount(recipientOptions)
+    }
 
-    var selectedTarget by remember { mutableStateOf("ALL") }
     var invoiceNumber by remember(state.sessionId) { mutableStateOf(state.invoiceNumber) }
     var recipientName by remember(state.sessionId) { mutableStateOf(state.recipientName) }
     var noteMessage by remember(state.sessionId) { mutableStateOf("Siapkan barang sesuai daftar order ini") }
@@ -286,43 +290,17 @@ fun AdminInvoiceForwardDialog(
 
                 HorizontalDivider(color = palette.border)
 
-                // Target Recipient Picker (All or specific employee)
-                Text(
-                    text = "KIRIM KE KARYAWAN",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = palette.amberBright
+                // Multi-Select Target Recipient Picker (All or 1+ specific employees)
+                AdminRecipientMultiSelector(
+                    title = "KIRIM KE KARYAWAN",
+                    options = recipientOptions,
+                    selection = targetSelection,
+                    onSelectionChange = onUpdateTargetSelection,
+                    allChipSelectedContainer = palette.emeraldContainer,
+                    allChipSelectedLabel = palette.emeraldBright,
+                    showLanIpInChip = false,
+                    testTagPrefix = "forward_target"
                 )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    FilterChip(
-                        selected = selectedTarget == "ALL",
-                        onClick = { selectedTarget = "ALL" },
-                        label = { Text("Semua Karyawan (${activeDevices.size})") },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = palette.emeraldContainer,
-                            selectedLabelColor = palette.emeraldBright
-                        ),
-                        modifier = Modifier.testTag("forward_target_all")
-                    )
-                    activeDevices.forEach { dev ->
-                        val isLanOnline = dev.employeeUid in onlineUids
-                        FilterChip(
-                            selected = selectedTarget == dev.employeeUid,
-                            onClick = { selectedTarget = dev.employeeUid },
-                            leadingIcon = if (isLanOnline) {
-                                { Icon(Icons.Default.Wifi, contentDescription = "LAN", modifier = Modifier.size(16.dp), tint = palette.tealBright) }
-                            } else null,
-                            label = { Text(dev.deviceLabel) },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = palette.tealContainer,
-                                selectedLabelColor = palette.tealBright
-                            ),
-                            modifier = Modifier.testTag("forward_target_${dev.employeeUid}")
-                        )
-                    }
-                }
 
                 // Order Metadata (No Prices!)
                 Row(
@@ -450,6 +428,12 @@ fun AdminInvoiceForwardDialog(
                     ) {
                         Text("Batal")
                     }
+                    val sendOrderLabel = when {
+                        isSending -> "Mengirim..."
+                        effectiveTargetCount == 0 -> "Pilih Karyawan"
+                        targetSelection.selectAll -> "Kirim ke Semua ($effectiveTargetCount)"
+                        else -> "Kirim ke $effectiveTargetCount Karyawan"
+                    }
                     Button(
                         onClick = {
                             val cleanItems = editableItems
@@ -461,14 +445,14 @@ fun AdminInvoiceForwardDialog(
                                 if (recipientName.isNotBlank()) append(" • $recipientName")
                             }.take(290)
                             onForward(
-                                selectedTarget,
+                                targetSelection,
                                 invoiceNumber.trim(),
                                 recipientName.trim(),
                                 fallbackMsg,
                                 cleanItems
                             )
                         },
-                        enabled = !isSending && !state.isExtracting && activeDevices.isNotEmpty(),
+                        enabled = !isSending && !state.isExtracting && effectiveTargetCount > 0,
                         modifier = Modifier
                             .weight(0.65f)
                             .heightIn(min = 52.dp)
@@ -481,13 +465,13 @@ fun AdminInvoiceForwardDialog(
                         Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Kirim Order")
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = if (isSending) "Mengirim..." else "Kirim Order ke Karyawan",
+                            text = sendOrderLabel,
                             fontWeight = FontWeight.Bold
                         )
                     }
                 }
 
-                if (activeDevices.isEmpty()) {
+                if (recipientOptions.isEmpty()) {
                     Text(
                         text = "Belum ada perangkat Karyawan aktif yang terhubung ke ruang kerja ini.",
                         style = MaterialTheme.typography.bodySmall,

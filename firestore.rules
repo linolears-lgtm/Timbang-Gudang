@@ -180,6 +180,66 @@ service cloud.firestore {
         (!('imageBase64' in data) || (data.imageBase64 is string && data.imageBase64.size() <= 280000));
     }
 
+    function isValidAuditPhoto(data) {
+      return data.adminUid is string && data.adminUid.size() >= 1 && data.adminUid.size() <= 128 &&
+        data.employeeUid is string && data.employeeUid.size() >= 1 && data.employeeUid.size() <= 128 &&
+        data.ticketId is string && data.ticketId.size() >= 1 && data.ticketId.size() <= 128 &&
+        data.rowIndex is int && data.rowIndex >= 0 && data.rowIndex <= 299 &&
+        data.rowId is string && data.rowId.size() >= 1 && data.rowId.size() <= 128 &&
+        data.weightKg is number && data.weightKg > 0 && data.weightKg <= 100000 &&
+        data.captureSource is string && data.captureSource in ['MANUAL', 'VOICE', 'BLE_AUTOFILL', 'BLE_CYCLE', 'OCR_MANUAL', 'OCR_CYCLE'] &&
+        data.webpBase64 is string && data.webpBase64.size() >= 10 && data.webpBase64.size() <= 260000 &&
+        data.fileSizeBytes is int && data.fileSizeBytes >= 1 && data.fileSizeBytes <= 200000 &&
+        data.capturedAt is timestamp && data.capturedAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidOcrProfile(data) {
+      return data.adminUid is string && data.adminUid.size() >= 1 && data.adminUid.size() <= 128 &&
+        data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128 &&
+        data.dominantDecimalPlaces is int && data.dominantDecimalPlaces >= 0 && data.dominantDecimalPlaces <= 3 &&
+        data.dominantStepIncrement is number && data.dominantStepIncrement >= 0.01 && data.dominantStepIncrement <= 10.0 &&
+        data.totalLearnedSamples is int && data.totalLearnedSamples >= 0 && data.totalLearnedSamples <= 10000000 &&
+        data.commodityPriorsJson is string && data.commodityPriorsJson.size() <= 40000 &&
+        data.tokenCorrectionsJson is string && data.tokenCorrectionsJson.size() <= 40000 &&
+        data.charConfusionsJson is string && data.charConfusionsJson.size() <= 8000 &&
+        data.decimalVotesJson is string && data.decimalVotesJson.size() <= 2000 &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidCameraPolicy(data) {
+      return data.adminUid is string && data.adminUid.size() >= 1 && data.adminUid.size() <= 128 &&
+        data.allowEmployeeCameraControl is bool &&
+        data.globalOcrContributeEnabled is bool &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidGlobalOcrShard(data) {
+      return data.contributorUid is string && data.contributorUid.size() >= 1 && data.contributorUid.size() <= 128 &&
+        data.dominantDecimalPlaces is int && data.dominantDecimalPlaces >= 0 && data.dominantDecimalPlaces <= 3 &&
+        data.dominantStepIncrement is number && data.dominantStepIncrement >= 0.01 && data.dominantStepIncrement <= 10.0 &&
+        data.totalLearnedSamples is int && data.totalLearnedSamples >= 0 && data.totalLearnedSamples <= 10000000 &&
+        data.commodityPriorsJson is string && data.commodityPriorsJson.size() <= 40000 &&
+        data.tokenCorrectionsJson is string && data.tokenCorrectionsJson.size() <= 40000 &&
+        data.charConfusionsJson is string && data.charConfusionsJson.size() <= 8000 &&
+        data.decimalVotesJson is string && data.decimalVotesJson.size() <= 2000 &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidGlobalOcrExemplar(data) {
+      return data.exemplarId is string && data.exemplarId.size() >= 1 && data.exemplarId.size() <= 128 &&
+        data.contributorUid is string && data.contributorUid.size() >= 1 && data.contributorUid.size() <= 128 &&
+        data.weightKg is number && data.weightKg > 0 && data.weightKg <= 10000 &&
+        data.formattedWeight is string && data.formattedWeight.size() >= 1 && data.formattedWeight.size() <= 20 &&
+        data.rawOcrText is string && data.rawOcrText.size() <= 40 &&
+        data.commodityName is string && data.commodityName.size() <= 60 &&
+        data.visualHashHex is string && data.visualHashHex.size() == 32 &&
+        data.lcdCropWebpBase64 is string && data.lcdCropWebpBase64.size() >= 10 && data.lcdCropWebpBase64.size() <= 16000 &&
+        data.captureSource is string && data.captureSource in ['MANUAL', 'VOICE', 'BLE_AUTOFILL', 'BLE_CYCLE', 'OCR_MANUAL', 'OCR_CYCLE', 'GEMINI_VISION'] &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
     // --- 1. Hashed Pairing Lookup (No listing, no PII) ---
     match /pairingCodes/{pairingKey} {
       allow list: if false;
@@ -225,7 +285,7 @@ service cloud.firestore {
         allow list: if false;
         allow get: if isSignedIn() &&
           (
-            ((configId == 'catalog' || configId == 'stockMeta' || configId == 'appUpdate') &&
+            ((configId == 'catalog' || configId == 'stockMeta' || configId == 'appUpdate' || configId == 'cameraPolicy') &&
               (request.auth.uid == adminUid || isActiveEmployee(adminUid))) ||
             (configId == 'stockOverrides' && request.auth.uid == adminUid)
           );
@@ -248,7 +308,11 @@ service cloud.firestore {
             (configId == 'appUpdate' &&
               isValidAppUpdate(incoming()) &&
               incoming().keys().hasAll(['adminUid', 'targetVersionCode', 'targetVersionName', 'testingTrack', 'playStoreUrl', 'pushId', 'pushedAt', 'updatedAt']) &&
-              incoming().keys().hasOnly(['adminUid', 'targetVersionCode', 'targetVersionName', 'testingTrack', 'playStoreUrl', 'releaseNotes', 'pushId', 'pushedAt', 'updatedAt']))
+              incoming().keys().hasOnly(['adminUid', 'targetVersionCode', 'targetVersionName', 'testingTrack', 'playStoreUrl', 'releaseNotes', 'pushId', 'pushedAt', 'updatedAt'])) ||
+            (configId == 'cameraPolicy' &&
+              isValidCameraPolicy(incoming()) &&
+              incoming().keys().hasAll(['adminUid', 'allowEmployeeCameraControl', 'globalOcrContributeEnabled', 'updatedAt']) &&
+              incoming().keys().hasOnly(['adminUid', 'allowEmployeeCameraControl', 'globalOcrContributeEnabled', 'updatedAt']))
           );
         allow update: if isSignedIn() &&
           request.auth.uid == adminUid &&
@@ -265,10 +329,13 @@ service cloud.firestore {
               incoming().diff(existing()).affectedKeys().hasOnly(['overridesByItemKey', 'overridesByName', 'updatedAt'])) ||
             (configId == 'appUpdate' &&
               isValidAppUpdate(incoming()) &&
-              incoming().diff(existing()).affectedKeys().hasOnly(['targetVersionCode', 'targetVersionName', 'testingTrack', 'playStoreUrl', 'releaseNotes', 'pushId', 'pushedAt', 'updatedAt']))
+              incoming().diff(existing()).affectedKeys().hasOnly(['targetVersionCode', 'targetVersionName', 'testingTrack', 'playStoreUrl', 'releaseNotes', 'pushId', 'pushedAt', 'updatedAt'])) ||
+            (configId == 'cameraPolicy' &&
+              isValidCameraPolicy(incoming()) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['allowEmployeeCameraControl', 'globalOcrContributeEnabled', 'updatedAt']))
           );
         allow delete: if isSignedIn() &&
-          (configId == 'catalog' || configId == 'stockMeta' || configId == 'stockOverrides' || configId == 'appUpdate') &&
+          (configId == 'catalog' || configId == 'stockMeta' || configId == 'stockOverrides' || configId == 'appUpdate' || configId == 'cameraPolicy') &&
           request.auth.uid == adminUid;
       }
 
@@ -445,6 +512,98 @@ service cloud.firestore {
           );
         allow delete: if isSignedIn() && isValidId(alertId) && request.auth.uid == adminUid;
       }
+
+      // --- 8. Weighing Audit Photos (Lightweight WebP, 45-Day Auto-Purge) ---
+      match /auditPhotos/{photoId} {
+        allow get: if isSignedIn() &&
+          isValidId(photoId) &&
+          (request.auth.uid == adminUid || (existing().employeeUid == request.auth.uid && isActiveEmployee(adminUid)));
+        allow list: if isSignedIn() &&
+          (request.auth.uid == adminUid || (resource.data.employeeUid == request.auth.uid && isActiveEmployee(adminUid)));
+        allow create: if isSignedIn() &&
+          isValidId(photoId) &&
+          isValidAuditPhoto(incoming()) &&
+          incoming().adminUid == adminUid &&
+          incoming().employeeUid == request.auth.uid &&
+          incoming().keys().hasAll(['adminUid', 'employeeUid', 'ticketId', 'rowIndex', 'rowId', 'weightKg', 'captureSource', 'webpBase64', 'fileSizeBytes', 'capturedAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['adminUid', 'employeeUid', 'ticketId', 'rowIndex', 'rowId', 'weightKg', 'captureSource', 'webpBase64', 'fileSizeBytes', 'capturedAt', 'updatedAt']) &&
+          (request.auth.uid == adminUid || isActiveEmployee(adminUid));
+        allow update: if isSignedIn() &&
+          isValidId(photoId) &&
+          isValidAuditPhoto(incoming()) &&
+          incoming().adminUid == existing().adminUid &&
+          incoming().employeeUid == existing().employeeUid &&
+          incoming().capturedAt == existing().capturedAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['ticketId', 'rowIndex', 'rowId', 'weightKg', 'captureSource', 'webpBase64', 'fileSizeBytes', 'updatedAt']) &&
+          (request.auth.uid == adminUid || (existing().employeeUid == request.auth.uid && isActiveEmployee(adminUid)));
+        allow delete: if isSignedIn() &&
+          isValidId(photoId) &&
+          (request.auth.uid == adminUid || (existing().employeeUid == request.auth.uid && isActiveEmployee(adminUid)));
+      }
+
+      // --- 9. Shared Workspace Historical OCR Learning Profile ---
+      match /ocrProfile/shared {
+        allow list: if false;
+        allow get: if isSignedIn() &&
+          (request.auth.uid == adminUid || isActiveEmployee(adminUid));
+        allow create: if isSignedIn() &&
+          isValidOcrProfile(incoming()) &&
+          incoming().adminUid == adminUid &&
+          incoming().updatedByUid == request.auth.uid &&
+          incoming().keys().hasAll(['adminUid', 'updatedByUid', 'dominantDecimalPlaces', 'dominantStepIncrement', 'totalLearnedSamples', 'commodityPriorsJson', 'tokenCorrectionsJson', 'charConfusionsJson', 'decimalVotesJson', 'updatedAt']) &&
+          incoming().keys().hasOnly(['adminUid', 'updatedByUid', 'dominantDecimalPlaces', 'dominantStepIncrement', 'totalLearnedSamples', 'commodityPriorsJson', 'tokenCorrectionsJson', 'charConfusionsJson', 'decimalVotesJson', 'updatedAt']) &&
+          (request.auth.uid == adminUid || isActiveEmployee(adminUid));
+        allow update: if isSignedIn() &&
+          isValidOcrProfile(incoming()) &&
+          incoming().adminUid == existing().adminUid &&
+          incoming().updatedByUid == request.auth.uid &&
+          incoming().keys().hasAll(['adminUid', 'updatedByUid', 'dominantDecimalPlaces', 'dominantStepIncrement', 'totalLearnedSamples', 'commodityPriorsJson', 'tokenCorrectionsJson', 'charConfusionsJson', 'decimalVotesJson', 'updatedAt']) &&
+          incoming().keys().hasOnly(['adminUid', 'updatedByUid', 'dominantDecimalPlaces', 'dominantStepIncrement', 'totalLearnedSamples', 'commodityPriorsJson', 'tokenCorrectionsJson', 'charConfusionsJson', 'decimalVotesJson', 'updatedAt']) &&
+          (request.auth.uid == adminUid || isActiveEmployee(adminUid));
+        allow delete: if isSignedIn() && request.auth.uid == adminUid;
+      }
+    }
+
+    // --- 10. Global Cloud OCR Learning Shards (Owned per Contributor, Shared Read for All App Users) ---
+    match /globalOcrShards/{contributorUid} {
+      allow get, list: if isSignedIn();
+      allow create: if isSignedIn() &&
+        isValidId(contributorUid) &&
+        request.auth.uid == contributorUid &&
+        isValidGlobalOcrShard(incoming()) &&
+        incoming().contributorUid == contributorUid &&
+        incoming().keys().hasAll(['contributorUid', 'dominantDecimalPlaces', 'dominantStepIncrement', 'totalLearnedSamples', 'commodityPriorsJson', 'tokenCorrectionsJson', 'charConfusionsJson', 'decimalVotesJson', 'updatedAt']) &&
+        incoming().keys().hasOnly(['contributorUid', 'dominantDecimalPlaces', 'dominantStepIncrement', 'totalLearnedSamples', 'commodityPriorsJson', 'tokenCorrectionsJson', 'charConfusionsJson', 'decimalVotesJson', 'updatedAt']);
+      allow update: if isSignedIn() &&
+        isValidId(contributorUid) &&
+        request.auth.uid == contributorUid &&
+        isValidGlobalOcrShard(incoming()) &&
+        incoming().contributorUid == existing().contributorUid &&
+        incoming().keys().hasAll(['contributorUid', 'dominantDecimalPlaces', 'dominantStepIncrement', 'totalLearnedSamples', 'commodityPriorsJson', 'tokenCorrectionsJson', 'charConfusionsJson', 'decimalVotesJson', 'updatedAt']) &&
+        incoming().keys().hasOnly(['contributorUid', 'dominantDecimalPlaces', 'dominantStepIncrement', 'totalLearnedSamples', 'commodityPriorsJson', 'tokenCorrectionsJson', 'charConfusionsJson', 'decimalVotesJson', 'updatedAt']);
+      allow delete: if isSignedIn() && isValidId(contributorUid) && request.auth.uid == contributorUid;
+    }
+
+    // --- 11. Global Cloud OCR Visual LCD Exemplars (Owned per Contributor, Shared Read for All App Users) ---
+    match /globalOcrExemplars/{exemplarId} {
+      allow get, list: if isSignedIn();
+      allow create: if isSignedIn() &&
+        isValidId(exemplarId) &&
+        isValidGlobalOcrExemplar(incoming()) &&
+        incoming().exemplarId == exemplarId &&
+        incoming().contributorUid == request.auth.uid &&
+        incoming().keys().hasAll(['exemplarId', 'contributorUid', 'weightKg', 'formattedWeight', 'rawOcrText', 'commodityName', 'visualHashHex', 'lcdCropWebpBase64', 'captureSource', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['exemplarId', 'contributorUid', 'weightKg', 'formattedWeight', 'rawOcrText', 'commodityName', 'visualHashHex', 'lcdCropWebpBase64', 'captureSource', 'createdAt', 'updatedAt']);
+      allow update: if isSignedIn() &&
+        isValidId(exemplarId) &&
+        existing().contributorUid == request.auth.uid &&
+        isValidGlobalOcrExemplar(incoming()) &&
+        incoming().exemplarId == existing().exemplarId &&
+        incoming().contributorUid == existing().contributorUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().keys().hasAll(['exemplarId', 'contributorUid', 'weightKg', 'formattedWeight', 'rawOcrText', 'commodityName', 'visualHashHex', 'lcdCropWebpBase64', 'captureSource', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['exemplarId', 'contributorUid', 'weightKg', 'formattedWeight', 'rawOcrText', 'commodityName', 'visualHashHex', 'lcdCropWebpBase64', 'captureSource', 'createdAt', 'updatedAt']);
+      allow delete: if isSignedIn() && isValidId(exemplarId) && existing().contributorUid == request.auth.uid;
     }
   }
 }

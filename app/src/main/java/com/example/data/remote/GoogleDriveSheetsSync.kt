@@ -38,6 +38,18 @@ data class SheetsSyncResult(
     val message: String
 )
 
+data class DriveAuditPhotoUploadItem(
+    val photoId: String,
+    val fileName: String,
+    val webpBytes: ByteArray
+)
+
+data class DrivePhotoBackupResult(
+    val folderId: String,
+    val uploadedPhotoIds: List<String>,
+    val message: String
+)
+
 /**
  * Direct OAuth2 Google Drive v3 & Google Sheets v4 sync using Admin's personal Google account
  * with least-privilege scopes: drive.file and spreadsheets.
@@ -48,6 +60,7 @@ class GoogleDriveSheetsSync(private val context: Context) {
         private const val SCOPE_DRIVE_FILE = "https://www.googleapis.com/auth/drive.file"
         private const val SCOPE_SHEETS = "https://www.googleapis.com/auth/spreadsheets"
         private const val FOLDER_NAME = "Timbang Gudang"
+        private const val AUDIT_PHOTOS_FOLDER_NAME = "Foto Audit Timbangan"
         private const val SHEET_TITLE = "Timbang Gudang - Data Operasional"
         private const val TAB_SUMMARY = "Ringkasan Harian & Komoditas"
         private const val TAB_APPROVED = "Riwayat Nota Approved"
@@ -361,5 +374,123 @@ class GoogleDriveSheetsSync(private val context: Context) {
             )
         }
         return rows
+    }
+
+    suspend fun backupAuditPhotosToDrive(
+        accessToken: String,
+        existingRootFolderId: String,
+        items: List<DriveAuditPhotoUploadItem>
+    ): Result<DrivePhotoBackupResult> = withContext(Dispatchers.IO) {
+        try {
+            if (items.isEmpty()) {
+                return@withContext Result.success(
+                    DrivePhotoBackupResult(
+                        folderId = existingRootFolderId,
+                        uploadedPhotoIds = emptyList(),
+                        message = "Semua foto audit sudah di-backup ke Google Drive."
+                    )
+                )
+            }
+            val rootFolderId = ensureDriveFolder(accessToken, existingRootFolderId)
+            val photosFolderId = ensureSubFolder(accessToken, rootFolderId, AUDIT_PHOTOS_FOLDER_NAME)
+            val uploadedIds = mutableListOf<String>()
+
+            for (item in items) {
+                val ok = uploadWebpMultipart(
+                    token = accessToken,
+                    parentFolderId = photosFolderId,
+                    fileName = item.fileName,
+                    webpBytes = item.webpBytes
+                )
+                if (ok) uploadedIds.add(item.photoId)
+            }
+
+            Result.success(
+                DrivePhotoBackupResult(
+                    folderId = rootFolderId,
+                    uploadedPhotoIds = uploadedIds,
+                    message = "Berhasil backup ${uploadedIds.size}/${items.size} foto audit ke Google Drive ($AUDIT_PHOTOS_FOLDER_NAME)."
+                )
+            )
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private fun ensureSubFolder(token: String, parentFolderId: String, folderName: String): String {
+        val query = URLEncoder.encode(
+            "name='$folderName' and '$parentFolderId' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false",
+            "UTF-8"
+        )
+        val searchReq = Request.Builder()
+            .url("https://www.googleapis.com/drive/v3/files?q=$query&fields=files(id,name)")
+            .header("Authorization", "Bearer $token")
+            .get()
+            .build()
+        client.newCall(searchReq).execute().use { resp ->
+            if (resp.isSuccessful) {
+                val files = JSONObject(resp.body?.string().orEmpty()).optJSONArray("files")
+                if (files != null && files.length() > 0) {
+                    val id = files.getJSONObject(0).optString("id")
+                    if (id.isNotBlank()) return id
+                }
+            }
+        }
+
+        val createBody = JSONObject().apply {
+            put("name", folderName)
+            put("mimeType", "application/vnd.google-apps.folder")
+            put("parents", JSONArray().put(parentFolderId))
+        }.toString().toRequestBody(JSON_MEDIA)
+
+        val createReq = Request.Builder()
+            .url("https://www.googleapis.com/drive/v3/files?fields=id")
+            .header("Authorization", "Bearer $token")
+            .post(createBody)
+            .build()
+        client.newCall(createReq).execute().use { resp ->
+            val bodyStr = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("Gagal membuat subfolder Drive (${resp.code}): $bodyStr")
+            }
+            return JSONObject(bodyStr).getString("id")
+        }
+    }
+
+    private fun uploadWebpMultipart(
+        token: String,
+        parentFolderId: String,
+        fileName: String,
+        webpBytes: ByteArray
+    ): Boolean {
+        val boundary = "timbang_webp_${System.currentTimeMillis()}"
+        val metadataJson = JSONObject().apply {
+            put("name", fileName)
+            put("parents", JSONArray().put(parentFolderId))
+            put("mimeType", "image/webp")
+        }.toString()
+
+        val prefix = buildString {
+            append("--$boundary\r\n")
+            append("Content-Type: application/json; charset=UTF-8\r\n\r\n")
+            append(metadataJson)
+            append("\r\n--$boundary\r\n")
+            append("Content-Type: image/webp\r\n\r\n")
+        }.toByteArray(Charsets.UTF_8)
+        val suffix = "\r\n--$boundary--\r\n".toByteArray(Charsets.UTF_8)
+
+        val combined = ByteArray(prefix.size + webpBytes.size + suffix.size)
+        System.arraycopy(prefix, 0, combined, 0, prefix.size)
+        System.arraycopy(webpBytes, 0, combined, prefix.size, webpBytes.size)
+        System.arraycopy(suffix, 0, combined, prefix.size + webpBytes.size, suffix.size)
+
+        val body = combined.toRequestBody("multipart/related; boundary=$boundary".toMediaType())
+        val req = Request.Builder()
+            .url("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id")
+            .header("Authorization", "Bearer $token")
+            .post(body)
+            .build()
+
+        return client.newCall(req).execute().use { it.isSuccessful }
     }
 }

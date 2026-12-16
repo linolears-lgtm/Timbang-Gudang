@@ -19,6 +19,12 @@
     <!-- On-device Indonesian voice input (SpeechRecognizer) -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
+    <!-- Smart Floating Auto-Capture Camera & ML Kit OCR -->
+    <uses-feature
+        android:name="android.hardware.camera"
+        android:required="false" />
+    <uses-permission android:name="android.permission.CAMERA" />
+
     <!-- Bluetooth Low Energy (Alexa TM2 / BleSeriaPort weight scale) -->
     <uses-feature
         android:name="android.hardware.bluetooth_le"

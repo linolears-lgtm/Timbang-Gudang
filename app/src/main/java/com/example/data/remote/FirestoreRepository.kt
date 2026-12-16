@@ -6,10 +6,14 @@ import com.example.BuildConfig
 import com.example.R
 import com.example.domain.AppUpdateConfig
 import com.example.domain.ApprovedTicket
+import com.example.domain.AuditCaptureSource
+import com.example.domain.AuditPhotoRecord
 import com.example.domain.Commodity
 import com.example.domain.DefaultCommodities
+import com.example.domain.GlobalOcrExemplar
 import com.example.domain.LanAlert
 import com.example.domain.NotaMode
+import com.example.domain.OcrLearningProfile
 import com.example.domain.OrderChecklistItem
 import com.example.domain.PairedDevice
 import com.example.domain.PendingTicket
@@ -21,6 +25,7 @@ import com.example.domain.StockItem
 import com.example.domain.StockMeta
 import com.example.domain.StockStatus
 import com.example.domain.WeighingCalculator
+import com.example.domain.WorkspaceCameraPolicy
 import com.example.domain.WorkspaceInfo
 import com.google.firebase.Firebase
 import com.google.firebase.Timestamp
@@ -29,6 +34,7 @@ import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
@@ -1559,6 +1565,494 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
             pushedAtMillis = doc.getTimestamp("pushedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                 ?.toDate()?.time ?: 0L,
             hasConfig = true
+        )
+    }
+
+    // ==================== AUDIT PHOTOS (WEBP LIGHTWEIGHT CLOUD SYNC) ====================
+
+    suspend fun uploadAuditPhoto(
+        adminUid: String,
+        photo: AuditPhotoRecord,
+        webpBase64: String
+    ): Result<Unit> {
+        if (adminUid.isBlank() || photo.photoId.isBlank() || webpBase64.length !in 10..260_000) {
+            return Result.failure(IllegalArgumentException("Data foto audit tidak valid untuk sinkronisasi."))
+        }
+        val path = "workspaces/$adminUid/auditPhotos/${photo.photoId}"
+        return try {
+            val uid = requireUid()
+            val payload = mapOf(
+                "adminUid" to adminUid,
+                "employeeUid" to uid,
+                "ticketId" to photo.ticketScopeId.take(128).ifBlank { "DRAFT" },
+                "rowIndex" to photo.rowIndex.coerceIn(0, 299),
+                "rowId" to photo.rowId.take(128).ifBlank { "row_${photo.rowIndex}" },
+                "weightKg" to photo.weightKg.coerceIn(0.01, 100_000.0),
+                "captureSource" to photo.captureSource.id,
+                "webpBase64" to webpBase64,
+                "fileSizeBytes" to photo.fileSizeBytes.coerceIn(1, 200_000),
+                "capturedAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            db.collection("workspaces").document(adminUid)
+                .collection("auditPhotos").document(photo.photoId)
+                .set(payload)
+                .await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun rebindAuditPhotoTicket(
+        adminUid: String,
+        photoId: String,
+        newTicketId: String
+    ): Result<Unit> {
+        if (adminUid.isBlank() || photoId.isBlank() || newTicketId.isBlank()) {
+            return Result.success(Unit)
+        }
+        val path = "workspaces/$adminUid/auditPhotos/$photoId"
+        return try {
+            requireUid()
+            db.collection("workspaces").document(adminUid)
+                .collection("auditPhotos").document(photoId)
+                .update(
+                    mapOf(
+                        "ticketId" to newTicketId.take(128),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                .await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteAuditPhoto(adminUid: String, photoId: String): Result<Unit> {
+        if (adminUid.isBlank() || photoId.isBlank()) return Result.success(Unit)
+        val path = "workspaces/$adminUid/auditPhotos/$photoId"
+        return try {
+            requireUid()
+            db.collection("workspaces").document(adminUid)
+                .collection("auditPhotos").document(photoId)
+                .delete()
+                .await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun fetchAuditPhotosForTicket(
+        adminUid: String,
+        ticketId: String,
+        employeeUidFilter: String? = null
+    ): Result<List<AuditPhotoRecord>> {
+        if (adminUid.isBlank() || ticketId.isBlank()) return Result.success(emptyList())
+        val path = "workspaces/$adminUid/auditPhotos"
+        return try {
+            val uid = requireUid()
+            val col = db.collection("workspaces").document(adminUid).collection("auditPhotos")
+            val query = if (employeeUidFilter != null && uid != adminUid) {
+                col.whereEqualTo("employeeUid", employeeUidFilter).whereEqualTo("ticketId", ticketId)
+            } else if (uid != adminUid) {
+                col.whereEqualTo("employeeUid", uid).whereEqualTo("ticketId", ticketId)
+            } else {
+                col.whereEqualTo("ticketId", ticketId)
+            }
+            val snap = query.get().await()
+            val items = snap.documents.mapNotNull { doc -> parseAuditPhotoDoc(doc) }
+                .sortedBy { it.rowIndex }
+            Result.success(items)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteAuditPhotosForTicket(
+        adminUid: String,
+        ticketId: String,
+        employeeUidFilter: String? = null
+    ): Result<Int> {
+        val fetched = fetchAuditPhotosForTicket(adminUid, ticketId, employeeUidFilter).getOrElse {
+            return Result.failure(it)
+        }
+        if (fetched.isEmpty()) return Result.success(0)
+        val path = "workspaces/$adminUid/auditPhotos"
+        return try {
+            requireUid()
+            var deleted = 0
+            fetched.chunked(400).forEach { chunk ->
+                val batch = db.batch()
+                chunk.forEach { photo ->
+                    val ref = db.collection("workspaces").document(adminUid)
+                        .collection("auditPhotos").document(photo.photoId)
+                    batch.delete(ref)
+                }
+                batch.commit().await()
+                deleted += chunk.size
+            }
+            Result.success(deleted)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun purgeExpiredAuditPhotos(
+        adminUid: String,
+        cutoffMillis: Long
+    ): Result<Int> {
+        if (adminUid.isBlank()) return Result.success(0)
+        val path = "workspaces/$adminUid/auditPhotos"
+        return try {
+            val uid = requireUid()
+            val cutoffTs = Timestamp(java.util.Date(cutoffMillis))
+            val col = db.collection("workspaces").document(adminUid).collection("auditPhotos")
+            val query = if (uid == adminUid) {
+                col.whereLessThan("capturedAt", cutoffTs).limit(200)
+            } else {
+                col.whereEqualTo("employeeUid", uid).whereLessThan("capturedAt", cutoffTs).limit(200)
+            }
+            val snap = query.get().await()
+            if (snap.isEmpty) return Result.success(0)
+            val batch = db.batch()
+            snap.documents.forEach { batch.delete(it.reference) }
+            batch.commit().await()
+            Result.success(snap.size())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, path)
+            Result.failure(e)
+        }
+    }
+
+    private fun parseAuditPhotoDoc(doc: DocumentSnapshot): AuditPhotoRecord? {
+        if (!doc.exists()) return null
+        val ticketId = doc.getString("ticketId") ?: return null
+        val rowIndex = (doc.get("rowIndex") as? Number)?.toInt() ?: 0
+        val rowId = doc.getString("rowId") ?: "row_$rowIndex"
+        val weightKg = (doc.get("weightKg") as? Number)?.toDouble() ?: 0.0
+        val source = AuditCaptureSource.fromRaw(doc.getString("captureSource"))
+        val base64 = doc.getString("webpBase64").orEmpty()
+        val fileSize = (doc.get("fileSizeBytes") as? Number)?.toInt() ?: 0
+        val capturedAt = doc.getTimestamp("capturedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            ?.toDate()?.time ?: System.currentTimeMillis()
+        return AuditPhotoRecord(
+            photoId = doc.id,
+            ticketScopeId = ticketId,
+            rowIndex = rowIndex,
+            rowId = rowId,
+            weightKg = weightKg,
+            captureSource = source,
+            localFilePath = "",
+            webpBase64 = base64,
+            fileSizeBytes = fileSize,
+            capturedAtMillis = capturedAt,
+            cloudSynced = true,
+            driveBackedUp = false
+        )
+    }
+
+    // ==================== SHARED WORKSPACE HISTORICAL OCR LEARNING PROFILE ====================
+
+    fun observeOcrLearningProfile(adminUid: String): Flow<OcrLearningProfile> = flow {
+        val path = "workspaces/$adminUid/ocrProfile/shared"
+        emitAll(
+            db.collection("workspaces").document(adminUid)
+                .collection("ocrProfile").document("shared")
+                .snapshots()
+                .map { snap -> parseOcrLearningProfile(snap) }
+                .catch { error ->
+                    val fsErr = unwrapFirestoreError(error)
+                    if (fsErr == null && error is CancellationException) throw error
+                    if (fsErr?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                        emit(OcrLearningProfile())
+                        return@catch
+                    }
+                    if (auth.currentUser != null) {
+                        handleFirestoreError(fsErr ?: error, OperationType.GET, path)
+                    }
+                    throw error
+                }
+        )
+    }
+
+    suspend fun saveOcrLearningProfile(
+        adminUid: String,
+        profile: OcrLearningProfile
+    ): Result<Unit> {
+        if (adminUid.isBlank()) return Result.success(Unit)
+        val path = "workspaces/$adminUid/ocrProfile/shared"
+        return try {
+            val uid = requireUid()
+            val payload = mapOf(
+                "adminUid" to adminUid,
+                "updatedByUid" to uid,
+                "dominantDecimalPlaces" to profile.dominantDecimalPlaces.coerceIn(0, 3),
+                "dominantStepIncrement" to profile.dominantStepIncrement.coerceIn(0.01, 10.0),
+                "totalLearnedSamples" to profile.totalLearnedSamples.coerceIn(0, 10_000_000),
+                "commodityPriorsJson" to profile.commodityPriorsToJson().take(40_000),
+                "tokenCorrectionsJson" to profile.tokenCorrectionsToJson().take(40_000),
+                "charConfusionsJson" to profile.charConfusionsToJson().take(8_000),
+                "decimalVotesJson" to profile.decimalVotesToJson().take(2_000),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            db.collection("workspaces").document(adminUid)
+                .collection("ocrProfile").document("shared")
+                .set(payload)
+                .await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    private fun parseOcrLearningProfile(doc: DocumentSnapshot): OcrLearningProfile {
+        if (!doc.exists()) return OcrLearningProfile()
+        val votes = OcrLearningProfile.parseIntMapJson(doc.getString("decimalVotesJson"))
+        val dec = (doc.get("dominantDecimalPlaces") as? Number)?.toInt()?.coerceIn(0, 3) ?: 2
+        val step = (doc.get("dominantStepIncrement") as? Number)?.toDouble()?.coerceIn(0.01, 10.0) ?: 0.05
+        val total = (doc.get("totalLearnedSamples") as? Number)?.toInt()?.coerceAtLeast(0) ?: 0
+        val updatedAt = doc.getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            ?.toDate()?.time ?: System.currentTimeMillis()
+        return OcrLearningProfile(
+            dominantDecimalPlaces = dec,
+            dominantStepIncrement = step,
+            totalLearnedSamples = total,
+            commodityPriors = OcrLearningProfile.parseCommodityPriorsJson(doc.getString("commodityPriorsJson")),
+            tokenCorrections = OcrLearningProfile.parseTokenCorrectionsJson(doc.getString("tokenCorrectionsJson")),
+            charConfusions = OcrLearningProfile.parseIntMapJson(doc.getString("charConfusionsJson")),
+            decimalVotes = votes,
+            updatedAtMillis = updatedAt
+        )
+    }
+
+    // ==================== WORKSPACE CAMERA POLICY (ADMIN-CONTROLLED EMPLOYEE LOCK) ====================
+
+    fun observeWorkspaceCameraPolicy(adminUid: String): Flow<WorkspaceCameraPolicy> = flow {
+        val path = "workspaces/$adminUid/config/cameraPolicy"
+        emitAll(
+            db.collection("workspaces").document(adminUid)
+                .collection("config").document("cameraPolicy")
+                .snapshots()
+                .map { snap ->
+                    if (!snap.exists()) {
+                        WorkspaceCameraPolicy()
+                    } else {
+                        val updatedAt = snap.getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                            ?.toDate()?.time ?: 0L
+                        WorkspaceCameraPolicy(
+                            allowEmployeeCameraControl = snap.getBoolean("allowEmployeeCameraControl") ?: false,
+                            globalOcrContributeEnabled = snap.getBoolean("globalOcrContributeEnabled") ?: true,
+                            updatedAtMillis = updatedAt
+                        )
+                    }
+                }
+                .catch { error ->
+                    val fsErr = unwrapFirestoreError(error)
+                    if (fsErr == null && error is CancellationException) throw error
+                    if (fsErr?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                        emit(WorkspaceCameraPolicy())
+                        return@catch
+                    }
+                    if (auth.currentUser != null) {
+                        handleFirestoreError(fsErr ?: error, OperationType.GET, path)
+                    }
+                    throw error
+                }
+        )
+    }
+
+    suspend fun saveWorkspaceCameraPolicy(
+        adminUid: String,
+        policy: WorkspaceCameraPolicy
+    ): Result<Unit> {
+        if (adminUid.isBlank()) return Result.success(Unit)
+        val path = "workspaces/$adminUid/config/cameraPolicy"
+        return try {
+            requireUid()
+            val payload = mapOf(
+                "adminUid" to adminUid,
+                "allowEmployeeCameraControl" to policy.allowEmployeeCameraControl,
+                "globalOcrContributeEnabled" to policy.globalOcrContributeEnabled,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            db.collection("workspaces").document(adminUid)
+                .collection("config").document("cameraPolicy")
+                .set(payload)
+                .await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    // ==================== GLOBAL CLOUD OCR LEARNING SHARDS & VISUAL EXEMPLARS ====================
+
+    fun observeGlobalOcrShards(limitCount: Long = 50L): Flow<List<OcrLearningProfile>> = flow {
+        val path = "globalOcrShards"
+        emitAll(
+            db.collection("globalOcrShards")
+                .orderBy("updatedAt", Query.Direction.DESCENDING)
+                .limit(limitCount)
+                .snapshots()
+                .map { snap -> snap.documents.map { parseOcrLearningProfile(it) } }
+                .catch { error ->
+                    val fsErr = unwrapFirestoreError(error)
+                    if (fsErr == null && error is CancellationException) throw error
+                    if (fsErr?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                        emit(emptyList())
+                        return@catch
+                    }
+                    if (auth.currentUser != null) {
+                        handleFirestoreError(fsErr ?: error, OperationType.LIST, path)
+                    }
+                    throw error
+                }
+        )
+    }
+
+    suspend fun saveOwnGlobalOcrShard(profile: OcrLearningProfile): Result<Unit> {
+        val uid = runCatching { requireUid() }.getOrNull() ?: return Result.success(Unit)
+        val path = "globalOcrShards/$uid"
+        return try {
+            val payload = mapOf(
+                "contributorUid" to uid,
+                "dominantDecimalPlaces" to profile.dominantDecimalPlaces.coerceIn(0, 3),
+                "dominantStepIncrement" to profile.dominantStepIncrement.coerceIn(0.01, 10.0),
+                "totalLearnedSamples" to profile.totalLearnedSamples.coerceIn(0, 10_000_000),
+                "commodityPriorsJson" to profile.commodityPriorsToJson().take(40_000),
+                "tokenCorrectionsJson" to profile.tokenCorrectionsToJson().take(40_000),
+                "charConfusionsJson" to profile.charConfusionsToJson().take(8_000),
+                "decimalVotesJson" to profile.decimalVotesToJson().take(2_000),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            db.collection("globalOcrShards").document(uid)
+                .set(payload)
+                .await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    fun observeGlobalOcrExemplars(limitCount: Long = 40L): Flow<List<GlobalOcrExemplar>> = flow {
+        val path = "globalOcrExemplars"
+        emitAll(
+            db.collection("globalOcrExemplars")
+                .orderBy("updatedAt", Query.Direction.DESCENDING)
+                .limit(limitCount)
+                .snapshots()
+                .map { snap -> snap.documents.mapNotNull { parseGlobalOcrExemplar(it) } }
+                .catch { error ->
+                    val fsErr = unwrapFirestoreError(error)
+                    if (fsErr == null && error is CancellationException) throw error
+                    if (fsErr?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                        emit(emptyList())
+                        return@catch
+                    }
+                    if (auth.currentUser != null) {
+                        handleFirestoreError(fsErr ?: error, OperationType.LIST, path)
+                    }
+                    throw error
+                }
+        )
+    }
+
+    suspend fun saveOwnGlobalOcrExemplar(
+        weightKg: Double,
+        formattedWeight: String,
+        rawOcrText: String,
+        commodityName: String,
+        visualHashHex: String,
+        lcdCropWebpBase64: String,
+        captureSource: String
+    ): Result<Unit> {
+        val uid = runCatching { requireUid() }.getOrNull() ?: return Result.success(Unit)
+        if (!weightKg.isFinite() || weightKg <= 0.0 || weightKg > 10_000.0) return Result.success(Unit)
+        if (visualHashHex.length != 32 || lcdCropWebpBase64.length !in 10..15_500) return Result.success(Unit)
+
+        val validSource = when (captureSource.uppercase()) {
+            "MANUAL", "VOICE", "BLE_AUTOFILL", "BLE_CYCLE", "OCR_MANUAL", "OCR_CYCLE", "GEMINI_VISION" -> captureSource.uppercase()
+            else -> "MANUAL"
+        }
+        val exemplarId = "ex_${uid.take(14)}_${System.currentTimeMillis()}"
+        val path = "globalOcrExemplars/$exemplarId"
+        return try {
+            val payload = mapOf(
+                "exemplarId" to exemplarId,
+                "contributorUid" to uid,
+                "weightKg" to weightKg,
+                "formattedWeight" to formattedWeight.trim().ifBlank { WeighingCalculator.formatKg(weightKg) }.take(20),
+                "rawOcrText" to rawOcrText.trim().take(40),
+                "commodityName" to commodityName.trim().take(60),
+                "visualHashHex" to visualHashHex,
+                "lcdCropWebpBase64" to lcdCropWebpBase64,
+                "captureSource" to validSource,
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            db.collection("globalOcrExemplars").document(exemplarId)
+                .set(payload)
+                .await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    private fun parseGlobalOcrExemplar(doc: DocumentSnapshot): GlobalOcrExemplar? {
+        if (!doc.exists()) return null
+        val id = doc.getString("exemplarId")?.takeIf { it.isNotBlank() } ?: doc.id
+        val uid = doc.getString("contributorUid").orEmpty()
+        val weight = (doc.get("weightKg") as? Number)?.toDouble() ?: return null
+        val hash = doc.getString("visualHashHex").orEmpty()
+        val crop = doc.getString("lcdCropWebpBase64").orEmpty()
+        if (uid.isBlank() || !weight.isFinite() || weight <= 0.0 || hash.length != 32 || crop.length < 10) return null
+        val createdAt = doc.getTimestamp("createdAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)?.toDate()?.time ?: 0L
+        val updatedAt = doc.getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)?.toDate()?.time ?: createdAt
+        return GlobalOcrExemplar(
+            exemplarId = id,
+            contributorUid = uid,
+            weightKg = weight,
+            formattedWeight = doc.getString("formattedWeight").orEmpty().ifBlank { WeighingCalculator.formatKg(weight) },
+            rawOcrText = doc.getString("rawOcrText").orEmpty(),
+            commodityName = doc.getString("commodityName").orEmpty(),
+            visualHashHex = hash,
+            lcdCropWebpBase64 = crop,
+            captureSource = doc.getString("captureSource").orEmpty().ifBlank { "MANUAL" },
+            createdAtMillis = createdAt,
+            updatedAtMillis = updatedAt
         )
     }
 }

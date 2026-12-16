@@ -6,7 +6,9 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.domain.AdminTargetSelection
 import com.example.domain.SessionConfig
 import com.example.domain.UserRole
 import kotlinx.coroutines.flow.Flow
@@ -28,6 +30,8 @@ class SessionPreferences(private val context: Context) {
         val DRIVE_FOLDER_ID = stringPreferencesKey("drive_folder_id")
         val SPREADSHEET_ID = stringPreferencesKey("spreadsheet_id")
         val AUTO_SYNC_SHEETS = booleanPreferencesKey("auto_sync_sheets")
+        val LAST_ALERT_TARGET_ALL = booleanPreferencesKey("last_alert_target_all")
+        val LAST_ALERT_TARGET_UIDS = stringSetPreferencesKey("last_alert_target_uids")
     }
 
     val sessionFlow: Flow<SessionConfig> = context.sessionDataStore.data.map { prefs ->
@@ -46,7 +50,32 @@ class SessionPreferences(private val context: Context) {
         )
     }
 
+    val lastAdminTargetSelectionFlow: Flow<AdminTargetSelection> = context.sessionDataStore.data.map { prefs ->
+        val isAll = prefs[Keys.LAST_ALERT_TARGET_ALL] ?: true
+        val uids = prefs[Keys.LAST_ALERT_TARGET_UIDS]
+            ?.map { it.trim() }
+            ?.filter { it.isNotBlank() }
+            ?.toSet()
+            .orEmpty()
+        if (isAll || uids.isEmpty()) {
+            AdminTargetSelection(selectAll = true, selectedUids = emptySet())
+        } else {
+            AdminTargetSelection(selectAll = false, selectedUids = uids)
+        }
+    }
+
     suspend fun current(): SessionConfig = sessionFlow.first()
+
+    suspend fun saveLastAdminTargetSelection(selection: AdminTargetSelection) {
+        context.sessionDataStore.edit { prefs ->
+            prefs[Keys.LAST_ALERT_TARGET_ALL] = selection.selectAll
+            if (selection.selectAll) {
+                prefs.remove(Keys.LAST_ALERT_TARGET_UIDS)
+            } else {
+                prefs[Keys.LAST_ALERT_TARGET_UIDS] = selection.selectedUids
+            }
+        }
+    }
 
     suspend fun saveAdminRole(workspaceName: String = "Timbang Gudang") {
         context.sessionDataStore.edit { prefs ->

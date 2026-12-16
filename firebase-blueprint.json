@@ -194,6 +194,91 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["adminUid", "targetVersionCode", "targetVersionName", "testingTrack", "playStoreUrl", "pushId", "pushedAt", "updatedAt"]
+    },
+    "AuditPhoto": {
+      "title": "AuditPhoto",
+      "description": "Lightweight WebP wide-audit photo linked to a weighing row (indicator + sack) with 45-day auto-purge.",
+      "type": "object",
+      "properties": {
+        "adminUid": { "type": "string" },
+        "employeeUid": { "type": "string" },
+        "ticketId": { "type": "string" },
+        "rowIndex": { "type": "integer" },
+        "rowId": { "type": "string" },
+        "weightKg": { "type": "number" },
+        "captureSource": { "type": "string", "enum": ["MANUAL", "VOICE", "BLE_AUTOFILL", "BLE_CYCLE", "OCR_MANUAL", "OCR_CYCLE"] },
+        "webpBase64": { "type": "string" },
+        "fileSizeBytes": { "type": "integer" },
+        "capturedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["adminUid", "employeeUid", "ticketId", "rowIndex", "rowId", "weightKg", "captureSource", "webpBase64", "fileSizeBytes", "capturedAt", "updatedAt"]
+    },
+    "OcrLearningProfile": {
+      "title": "OcrLearningProfile",
+      "description": "Shared workspace self-learning OCR calibration profile (commodity weight priors, decimal/step patterns, and 7-segment token corrections).",
+      "type": "object",
+      "properties": {
+        "adminUid": { "type": "string" },
+        "updatedByUid": { "type": "string" },
+        "dominantDecimalPlaces": { "type": "integer" },
+        "dominantStepIncrement": { "type": "number" },
+        "totalLearnedSamples": { "type": "integer" },
+        "commodityPriorsJson": { "type": "string" },
+        "tokenCorrectionsJson": { "type": "string" },
+        "charConfusionsJson": { "type": "string" },
+        "decimalVotesJson": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["adminUid", "updatedByUid", "dominantDecimalPlaces", "dominantStepIncrement", "totalLearnedSamples", "commodityPriorsJson", "tokenCorrectionsJson", "charConfusionsJson", "decimalVotesJson", "updatedAt"]
+    },
+    "WorkspaceCameraPolicy": {
+      "title": "WorkspaceCameraPolicy",
+      "description": "Admin-controlled camera & global OCR participation policy for Employee devices (default: employee camera forced ON in hidden background mode, no view/edit/turn-off).",
+      "type": "object",
+      "properties": {
+        "adminUid": { "type": "string" },
+        "allowEmployeeCameraControl": { "type": "boolean" },
+        "globalOcrContributeEnabled": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["adminUid", "allowEmployeeCameraControl", "globalOcrContributeEnabled", "updatedAt"]
+    },
+    "GlobalOcrShard": {
+      "title": "GlobalOcrShard",
+      "description": "Per-contributor global cloud OCR training shard merged across all app users (7-segment token corrections, char confusions, decimal/step votes, and commodity weight priors without ticket PII).",
+      "type": "object",
+      "properties": {
+        "contributorUid": { "type": "string" },
+        "dominantDecimalPlaces": { "type": "integer" },
+        "dominantStepIncrement": { "type": "number" },
+        "totalLearnedSamples": { "type": "integer" },
+        "commodityPriorsJson": { "type": "string" },
+        "tokenCorrectionsJson": { "type": "string" },
+        "charConfusionsJson": { "type": "string" },
+        "decimalVotesJson": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["contributorUid", "dominantDecimalPlaces", "dominantStepIncrement", "totalLearnedSamples", "commodityPriorsJson", "tokenCorrectionsJson", "charConfusionsJson", "decimalVotesJson", "updatedAt"]
+    },
+    "GlobalOcrExemplar": {
+      "title": "GlobalOcrExemplar",
+      "description": "Supervised LCD-only visual training exemplar (compact WebP crop + 8x16 perceptual hash + raw ML Kit text + confirmed ground-truth weight + commodity name) shared globally for on-device visual matching and Gemini Vision few-shot reading.",
+      "type": "object",
+      "properties": {
+        "exemplarId": { "type": "string" },
+        "contributorUid": { "type": "string" },
+        "weightKg": { "type": "number" },
+        "formattedWeight": { "type": "string" },
+        "rawOcrText": { "type": "string" },
+        "commodityName": { "type": "string" },
+        "visualHashHex": { "type": "string" },
+        "lcdCropWebpBase64": { "type": "string" },
+        "captureSource": { "type": "string", "enum": ["MANUAL", "VOICE", "BLE_AUTOFILL", "BLE_CYCLE", "OCR_MANUAL", "OCR_CYCLE", "GEMINI_VISION"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["exemplarId", "contributorUid", "weightKg", "formattedWeight", "rawOcrText", "commodityName", "visualHashHex", "lcdCropWebpBase64", "captureSource", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -244,6 +329,26 @@
     "/workspaces/{adminUid}/stockPublic/{categoryId}": {
       "schema": { "$ref": "#/entities/StockPublicBucket" },
       "description": "Employee-accessible category stock buckets gated by stockMeta.allowedCategories (no cost price)."
+    },
+    "/workspaces/{adminUid}/auditPhotos/{photoId}": {
+      "schema": { "$ref": "#/entities/AuditPhoto" },
+      "description": "Weighing row WebP audit photos synced asynchronously from Employee/Admin devices."
+    },
+    "/workspaces/{adminUid}/ocrProfile/shared": {
+      "schema": { "$ref": "#/entities/OcrLearningProfile" },
+      "description": "Workspace-wide historical OCR learning profile synced between Admin and active Employee devices."
+    },
+    "/workspaces/{adminUid}/config/cameraPolicy": {
+      "schema": { "$ref": "#/entities/WorkspaceCameraPolicy" },
+      "description": "Admin-controlled camera visibility/calibration permission for Employee devices and global OCR contribution toggle."
+    },
+    "/globalOcrShards/{contributorUid}": {
+      "schema": { "$ref": "#/entities/GlobalOcrShard" },
+      "description": "Per-contributor global OCR training shards readable by all signed-in users and writable only by the shard owner."
+    },
+    "/globalOcrExemplars/{exemplarId}": {
+      "schema": { "$ref": "#/entities/GlobalOcrExemplar" },
+      "description": "Global visual LCD crop + ground-truth weight exemplars readable by all signed-in users and writable only by the exemplar creator."
     }
   }
 }

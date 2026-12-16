@@ -11,13 +11,17 @@ import androidx.lifecycle.viewModelScope
 import android.os.SystemClock
 import com.example.data.ai.ExtractionSource
 import com.example.data.ai.InvoiceChecklistExtractor
+import com.example.data.ai.ScaleLcdVisionReader
 import com.example.data.ble.UniversalScaleManager
+import com.example.data.camera.AuditPhotoRepository
+import com.example.data.camera.Lcd7SegmentPreprocessor
 import com.example.data.export.BackupExportManager
 import com.example.data.lan.LanAlertManager
 import com.example.data.local.AppDatabase
 import com.example.data.local.ApprovedTicketEntity
 import com.example.data.local.CommodityEntity
 import com.example.data.local.DraftTicketEntity
+import com.example.data.local.OcrWeighPreferences
 import com.example.data.local.SavedScalePreferences
 import com.example.data.local.SessionPreferences
 import com.example.BuildConfig
@@ -26,8 +30,11 @@ import com.example.data.remote.FirestoreRepository
 import com.example.data.remote.GoogleDriveSheetsSync
 import android.graphics.Bitmap
 import android.provider.OpenableColumns
+import com.example.domain.AdminTargetSelection
 import com.example.domain.AppUpdateConfig
 import com.example.domain.ApprovedTicket
+import com.example.domain.AuditCaptureSource
+import com.example.domain.AuditPhotoRecord
 import com.example.domain.AutoWeighConfig
 import com.example.domain.AutoWeighRuntimeState
 import com.example.domain.AutoWeighStateMachine
@@ -36,11 +43,22 @@ import com.example.domain.BleScaleUiState
 import com.example.domain.BookKeeperCsvParser
 import com.example.domain.Commodity
 import com.example.domain.DefaultCommodities
+import com.example.domain.EmployeeAutoRoiLearner
+import com.example.domain.GlobalOcrExemplar
+import com.example.domain.GlobalOcrStats
 import com.example.domain.LanAlert
 import com.example.domain.LanPeer
 import com.example.domain.MacAddressUtils
+import com.example.domain.NormalizedRect
 import com.example.domain.NotaMode
+import com.example.domain.OcrHistoricalLearningEngine
+import com.example.domain.OcrLearningProfile
+import com.example.domain.OcrVisionVerifyState
+import com.example.domain.OcrVisualExemplarMatcher
+import com.example.domain.OcrWeighConfig
+import com.example.domain.OcrWeighMode
 import com.example.domain.OrderChecklistItem
+import com.example.domain.WorkspaceCameraPolicy
 import com.example.domain.PairedDevice
 import com.example.domain.ParsedCsvPreview
 import com.example.domain.PendingTicket
@@ -73,6 +91,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -117,7 +136,14 @@ class TimbangViewModel(
     private val driveSheetsSync: GoogleDriveSheetsSync,
     private val lanAlertManager: LanAlertManager,
     private val invoiceExtractor: InvoiceChecklistExtractor = InvoiceChecklistExtractor(),
+    private val scaleVisionReader: ScaleLcdVisionReader = ScaleLcdVisionReader(),
     private val savedScalePrefs: SavedScalePreferences = SavedScalePreferences(appContext),
+    private val ocrWeighPrefs: OcrWeighPreferences = OcrWeighPreferences(appContext),
+    private val auditPhotoRepo: AuditPhotoRepository = AuditPhotoRepository(
+        context = appContext,
+        dao = database.auditPhotoDao(),
+        firestoreRepo = firestoreRepo
+    ),
     scaleManagerOverride: UniversalScaleManager? = null
 ) : ViewModel() {
 
@@ -132,6 +158,35 @@ class TimbangViewModel(
 
     val sessionConfig: StateFlow<SessionConfig> = sessionPrefs.sessionFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SessionConfig())
+
+    val ocrWeighConfig: StateFlow<OcrWeighConfig> = ocrWeighPrefs.configFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), OcrWeighConfig())
+
+    private val _localOcrShard = MutableStateFlow(OcrLearningProfile())
+    private val _remoteGlobalShards = MutableStateFlow<List<OcrLearningProfile>>(emptyList())
+
+    private val _ocrLearningProfile = MutableStateFlow(OcrLearningProfile())
+    val ocrLearningProfile: StateFlow<OcrLearningProfile> = _ocrLearningProfile.asStateFlow()
+
+    private val _globalOcrExemplars = MutableStateFlow<List<GlobalOcrExemplar>>(emptyList())
+    val globalOcrExemplars: StateFlow<List<GlobalOcrExemplar>> = _globalOcrExemplars.asStateFlow()
+
+    private val _globalOcrStats = MutableStateFlow(GlobalOcrStats())
+    val globalOcrStats: StateFlow<GlobalOcrStats> = _globalOcrStats.asStateFlow()
+
+    private val _workspaceCameraPolicy = MutableStateFlow(WorkspaceCameraPolicy())
+    val workspaceCameraPolicy: StateFlow<WorkspaceCameraPolicy> = _workspaceCameraPolicy.asStateFlow()
+
+    private val _autoLearnedEmployeeRoi = MutableStateFlow<NormalizedRect?>(null)
+    val autoLearnedEmployeeRoi: StateFlow<NormalizedRect?> = _autoLearnedEmployeeRoi.asStateFlow()
+
+    private var employeeAutoRoiLearner = EmployeeAutoRoiLearner()
+
+    private val _ocrVisionVerifyState = MutableStateFlow<OcrVisionVerifyState>(OcrVisionVerifyState.Idle)
+    val ocrVisionVerifyState: StateFlow<OcrVisionVerifyState> = _ocrVisionVerifyState.asStateFlow()
+
+    private val _isBackingUpPhotosDrive = MutableStateFlow(false)
+    val isBackingUpPhotosDrive: StateFlow<Boolean> = _isBackingUpPhotosDrive.asStateFlow()
 
     private val _autoWeighRuntime = MutableStateFlow(AutoWeighRuntimeState())
     private val _isWeighingBleModeActive = MutableStateFlow(false)
@@ -234,16 +289,73 @@ class TimbangViewModel(
     val lanPeers: StateFlow<List<LanPeer>> = lanAlertManager.discoveredPeers
     val isScanningLan: StateFlow<Boolean> = lanAlertManager.isScanning
 
+    private val _adminTargetSelection = MutableStateFlow(AdminTargetSelection())
+    val adminTargetSelection: StateFlow<AdminTargetSelection> = _adminTargetSelection.asStateFlow()
+
     private val acknowledgedAlertIds = mutableSetOf<String>()
     private var roleJobs = mutableListOf<Job>()
     private var invoiceExtractionJob: Job? = null
+    private var ocrProfileSyncJob: Job? = null
+    private var ocrVisionVerifyJob: Job? = null
+    private var lastExemplarUploadRealtimeMs: Long = 0L
     private var pendingAutoSyncAfterConsent = false
+    private var pendingDrivePhotoBackupAfterConsent: Pair<String, String>? = null
     @Volatile
     private var suppressRoleRebind = false
 
     init {
         viewModelScope.launch {
             seedLocalCommoditiesIfEmpty()
+        }
+        viewModelScope.launch {
+            ocrWeighPrefs.cachedLearningProfileFlow.collect { cached ->
+                if (cached.totalLearnedSamples > 0 || cached.tokenCorrections.isNotEmpty()) {
+                    _localOcrShard.value = _localOcrShard.value.mergeWith(cached)
+                    recomputeActiveGlobalOcrModel()
+                }
+            }
+        }
+        viewModelScope.launch {
+            ocrWeighPrefs.cachedGlobalProfileFlow.collect { cachedGlobal ->
+                if (cachedGlobal.totalLearnedSamples > 0 && _remoteGlobalShards.value.isEmpty()) {
+                    _ocrLearningProfile.value = _ocrLearningProfile.value.mergeWith(cachedGlobal)
+                }
+            }
+        }
+        viewModelScope.launch {
+            ocrWeighPrefs.cachedGlobalExemplarsFlow.collect { cachedEx ->
+                if (cachedEx.isNotEmpty() && _globalOcrExemplars.value.isEmpty()) {
+                    _globalOcrExemplars.value = cachedEx
+                    _globalOcrStats.value = _globalOcrStats.value.copy(exemplarCount = cachedEx.size)
+                }
+            }
+        }
+        viewModelScope.launch {
+            ocrWeighPrefs.cachedCameraPolicyFlow.collect { cachedPolicy ->
+                if (_workspaceCameraPolicy.value.updatedAtMillis == 0L) {
+                    _workspaceCameraPolicy.value = cachedPolicy
+                }
+            }
+        }
+        viewModelScope.launch {
+            ocrWeighPrefs.autoLearnedRoiFlow.collect { savedAutoRoi ->
+                if (savedAutoRoi != null && _autoLearnedEmployeeRoi.value == null) {
+                    _autoLearnedEmployeeRoi.value = savedAutoRoi
+                    employeeAutoRoiLearner = EmployeeAutoRoiLearner(savedAutoRoi)
+                }
+            }
+        }
+        viewModelScope.launch {
+            runCatching { sessionPrefs.lastAdminTargetSelectionFlow.first() }.onSuccess { saved ->
+                val availableUids = AdminTargetSelection.buildRecipientOptions(_pairedDevices.value, lanPeers.value)
+                    .map { it.employeeUid }
+                    .toSet()
+                _adminTargetSelection.value = if (availableUids.isNotEmpty()) {
+                    saved.reconcileSavedWithAvailable(availableUids)
+                } else {
+                    saved
+                }
+            }
         }
         viewModelScope.launch {
             sessionPrefs.sessionFlow.collect { cfg ->
@@ -322,13 +434,153 @@ class TimbangViewModel(
         if (currentUserId.isBlank()) return
 
         when (cfg.role) {
-            UserRole.ADMIN -> startAdminBindings()
+            UserRole.ADMIN -> {
+                startAdminBindings()
+                launchAuditPhotoMaintenance(currentUserId)
+                launchOcrLearningBindings(currentUserId)
+            }
             UserRole.EMPLOYEE -> {
                 if (cfg.pairedAdminUid.isNotBlank()) {
                     startEmployeeBindings(cfg)
+                    launchAuditPhotoMaintenance(cfg.pairedAdminUid)
+                    launchOcrLearningBindings(cfg.pairedAdminUid)
                 }
             }
             UserRole.NONE -> Unit
+        }
+    }
+
+    private fun launchAuditPhotoMaintenance(targetAdminUid: String) {
+        roleJobs += viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                auditPhotoRepo.purgeOlderThan45Days(targetAdminUid)
+                auditPhotoRepo.flushUnsyncedPhotos(targetAdminUid)
+            }
+        }
+    }
+
+    private fun recomputeActiveGlobalOcrModel() {
+        val remoteShards = _remoteGlobalShards.value
+        val localShard = _localOcrShard.value
+        val mergedGlobal = OcrVisualExemplarMatcher.mergeGlobalShards(
+            remoteShards = remoteShards,
+            localShard = localShard
+        )
+        _ocrLearningProfile.value = mergedGlobal
+        _globalOcrStats.value = _globalOcrStats.value.copy(
+            contributorCount = maxOf(remoteShards.size, if (localShard.totalLearnedSamples > 0) 1 else 0),
+            totalGlobalSamples = mergedGlobal.totalLearnedSamples,
+            exemplarCount = _globalOcrExemplars.value.size
+        )
+    }
+
+    private fun launchOcrLearningBindings(targetAdminUid: String) {
+        // 1. Live Admin-controlled Workspace Camera Policy (Employee hide/lock & Global OCR opt-out)
+        roleJobs += viewModelScope.launch {
+            firestoreRepo.observeWorkspaceCameraPolicy(targetAdminUid)
+                .catch { /* Keep cached policy offline */ }
+                .collect { policy ->
+                    _workspaceCameraPolicy.value = policy
+                    withContext(Dispatchers.IO) {
+                        runCatching { ocrWeighPrefs.saveCachedCameraPolicy(policy) }
+                    }
+                }
+        }
+
+        // 2. Global Cloud OCR Community Shards (used fully by ALL app users)
+        roleJobs += viewModelScope.launch {
+            firestoreRepo.observeGlobalOcrShards(limitCount = 50L)
+                .catch { /* Offline cache remains active */ }
+                .collect { shards ->
+                    _remoteGlobalShards.value = shards
+                    recomputeActiveGlobalOcrModel()
+                    _globalOcrStats.value = _globalOcrStats.value.copy(
+                        isSynced = true,
+                        lastSyncedMillis = System.currentTimeMillis()
+                    )
+                    withContext(Dispatchers.IO) {
+                        runCatching { ocrWeighPrefs.saveCachedGlobalProfile(_ocrLearningProfile.value) }
+                    }
+                }
+        }
+
+        // 3. Global Cloud Visual LCD Exemplars (display crop + ground-truth weight for on-device & Gemini Vision few-shot)
+        roleJobs += viewModelScope.launch {
+            firestoreRepo.observeGlobalOcrExemplars(limitCount = 40L)
+                .catch { /* Offline cache remains active */ }
+                .collect { exemplars ->
+                    _globalOcrExemplars.value = exemplars
+                    _globalOcrStats.value = _globalOcrStats.value.copy(
+                        exemplarCount = exemplars.size,
+                        isSynced = true,
+                        lastSyncedMillis = System.currentTimeMillis()
+                    )
+                    withContext(Dispatchers.IO) {
+                        runCatching { ocrWeighPrefs.saveCachedGlobalExemplars(exemplars) }
+                    }
+                }
+        }
+
+        // 4. Legacy workspace OCR profile fallback merge into local shard
+        roleJobs += viewModelScope.launch {
+            firestoreRepo.observeOcrLearningProfile(targetAdminUid)
+                .catch { /* Non-fatal if offline */ }
+                .collect { remote ->
+                    val mergedLocal = _localOcrShard.value.mergeWith(remote)
+                    if (mergedLocal != _localOcrShard.value) {
+                        _localOcrShard.value = mergedLocal
+                        recomputeActiveGlobalOcrModel()
+                    }
+                }
+        }
+
+        // 5. Passive bootstrap from historical Approved + Pending weighing tickets (using normalized commodity name)
+        roleJobs += viewModelScope.launch {
+            combine(approvedHistory, pendingTickets) { approved, pending ->
+                val map = LinkedHashMap<String, MutableList<Double>>()
+                approved.forEach { t ->
+                    val key = OcrVisualExemplarMatcher.normalizeCommodityKey(t.commodityName).ifBlank { t.commodityId }
+                    if (key.isNotBlank() && t.weights.isNotEmpty()) {
+                        map.getOrPut(key) { mutableListOf() }.addAll(t.weights)
+                    }
+                }
+                pending.forEach { t ->
+                    val key = OcrVisualExemplarMatcher.normalizeCommodityKey(t.commodityName).ifBlank { t.commodityId }
+                    if (key.isNotBlank() && t.weights.isNotEmpty()) {
+                        map.getOrPut(key) { mutableListOf() }.addAll(t.weights)
+                    }
+                }
+                map
+            }.collect { weightsByCommodity ->
+                if (weightsByCommodity.isEmpty()) return@collect
+                val currentLocal = _localOcrShard.value
+                val bootstrapped = OcrHistoricalLearningEngine.bootstrapFromHistoricalTickets(
+                    current = currentLocal,
+                    weightsByCommodity = weightsByCommodity
+                )
+                if (bootstrapped.totalLearnedSamples > currentLocal.totalLearnedSamples ||
+                    bootstrapped.commodityPriors != currentLocal.commodityPriors
+                ) {
+                    _localOcrShard.value = bootstrapped
+                    recomputeActiveGlobalOcrModel()
+                    scheduleOcrProfilePersistence(targetAdminUid, bootstrapped)
+                }
+            }
+        }
+    }
+
+    private fun scheduleOcrProfilePersistence(targetAdminUid: String, localShard: OcrLearningProfile) {
+        ocrProfileSyncJob?.cancel()
+        ocrProfileSyncJob = viewModelScope.launch(Dispatchers.IO) {
+            runCatching { ocrWeighPrefs.saveCachedLearningProfile(localShard) }
+            runCatching { ocrWeighPrefs.saveCachedGlobalProfile(_ocrLearningProfile.value) }
+            delay(1_800L) // Debounce rapid consecutive sack inputs into one Firestore write
+            if (targetAdminUid.isNotBlank()) {
+                firestoreRepo.saveOcrLearningProfile(targetAdminUid, localShard)
+            }
+            if (_workspaceCameraPolicy.value.globalOcrContributeEnabled) {
+                firestoreRepo.saveOwnGlobalOcrShard(localShard)
+            }
         }
     }
 
@@ -378,7 +630,24 @@ class TimbangViewModel(
         roleJobs += viewModelScope.launch {
             firestoreRepo.observePairedDevices(currentUserId)
                 .catch { handleFlowError(it, "perangkat karyawan") }
-                .collect { _pairedDevices.value = it }
+                .collect { devices ->
+                    _pairedDevices.value = devices
+                    val currentSel = _adminTargetSelection.value
+                    if (!currentSel.selectAll && currentSel.selectedUids.isNotEmpty()) {
+                        val availableUids = AdminTargetSelection.buildRecipientOptions(devices, lanPeers.value)
+                            .map { it.employeeUid }
+                            .toSet()
+                        if (availableUids.isNotEmpty()) {
+                            val reconciled = currentSel.reconcileSavedWithAvailable(availableUids)
+                            if (reconciled != currentSel) {
+                                _adminTargetSelection.value = reconciled
+                                viewModelScope.launch(Dispatchers.IO) {
+                                    runCatching { sessionPrefs.saveLastAdminTargetSelection(reconciled) }
+                                }
+                            }
+                        }
+                    }
+                }
         }
 
         roleJobs += viewModelScope.launch {
@@ -694,6 +963,8 @@ class TimbangViewModel(
                 database.commodityDao().deleteAll()
                 database.approvedTicketDao().deleteAll()
                 database.draftTicketDao().deleteAll()
+                database.auditPhotoDao().deleteAll()
+                java.io.File(appContext.filesDir, "audit_photos").deleteRecursively()
             } catch (_: Exception) {
             }
             try {
@@ -828,9 +1099,17 @@ class TimbangViewModel(
         }
     }
 
-    fun clearDraft(mode: NotaMode) {
+    fun clearDraft(mode: NotaMode, deleteAuditPhotos: Boolean = true) {
+        val targetAdminUid = activeWorkspaceAdminUid()
         viewModelScope.launch(Dispatchers.IO) {
             database.draftTicketDao().clearDraft(mode.name)
+            if (deleteAuditPhotos) {
+                auditPhotoRepo.deleteAllPhotosForTicket(
+                    adminUid = targetAdminUid,
+                    ticketScopeId = "DRAFT_${mode.name}",
+                    employeeUidFilter = if (sessionConfig.value.role == UserRole.ADMIN) null else currentUserId
+                )
+            }
         }
     }
 
@@ -866,8 +1145,10 @@ class TimbangViewModel(
                 commodity = commodity,
                 mode = mode,
                 weights = weights
-            ).onSuccess {
-                clearDraft(mode)
+            ).onSuccess { submittedTicketId ->
+                val fromScope = editingTicketId?.takeIf { it.isNotBlank() } ?: "DRAFT_${mode.name}"
+                auditPhotoRepo.rebindTicketScope(targetAdminUid, fromScope, submittedTicketId)
+                database.draftTicketDao().clearDraft(mode.name)
                 postStatus(if (editingTicketId.isNullOrBlank()) "Nota terkirim ke Antrean Admin!" else "Perubahan nota berhasil diperbarui!")
                 onSuccess()
             }.onFailure { err ->
@@ -883,7 +1164,14 @@ class TimbangViewModel(
         if (targetAdminUid.isBlank()) return
         viewModelScope.launch {
             firestoreRepo.deletePendingTicket(targetAdminUid, ticketId)
-                .onSuccess { postStatus("Nota dibatalkan & dihapus dari antrean.") }
+                .onSuccess {
+                    auditPhotoRepo.deleteAllPhotosForTicket(
+                        adminUid = targetAdminUid,
+                        ticketScopeId = ticketId,
+                        employeeUidFilter = if (cfg.role == UserRole.ADMIN) null else currentUserId
+                    )
+                    postStatus("Nota dibatalkan & dihapus dari antrean.")
+                }
                 .onFailure { postStatus("Gagal membatalkan nota: ${it.localizedMessage}") }
         }
     }
@@ -941,7 +1229,14 @@ class TimbangViewModel(
             // 1. Always persist permanently to Admin's local Room SQLite first (offline-safe!)
             database.approvedTicketDao().upsert(ApprovedTicketEntity.fromDomain(approved))
 
-            // 2. Atomically mirror to Admin-only Firestore & remove from Employee pending queue
+            // 2. Rebind audit photos from pending/draft scope to the permanent approved ticket ID
+            val sourceScope = pendingTicketId?.takeIf { it.isNotBlank() } ?: "DRAFT_${mode.name}"
+            auditPhotoRepo.rebindTicketScope(currentUserId, sourceScope, approved.id)
+            if (pendingTicketId.isNullOrBlank()) {
+                database.draftTicketDao().clearDraft(mode.name)
+            }
+
+            // 3. Atomically mirror to Admin-only Firestore & remove from Employee pending queue
             firestoreRepo.approveTicketAtomically(approved, pendingTicketId)
                 .onFailure { err ->
                     postStatus("Tersimpan lokal HP Admin, sinkron Firestore tertunda: ${err.localizedMessage}")
@@ -951,7 +1246,7 @@ class TimbangViewModel(
             postStatus("Nota disetujui! Netto ${WeighingCalculator.formatKg(approved.nettoKg)} kg tersimpan.")
             onApproved(approved)
 
-            // 3. Auto-sync to Admin's Google Drive & Sheets if enabled (silent if already authorized)
+            // 4. Auto-sync to Admin's Google Drive & Sheets if enabled (silent if already authorized)
             if (sessionConfig.value.autoSyncSheets) {
                 triggerGoogleSheetsSync(interactiveConsent = false)
             }
@@ -999,9 +1294,22 @@ class TimbangViewModel(
                 pendingAutoSyncAfterConsent = false
                 viewModelScope.launch { performSheetsUploadWithToken(token) }
             }
+            val pendingPhotoTarget = pendingDrivePhotoBackupAfterConsent
+            if (pendingPhotoTarget != null) {
+                pendingDrivePhotoBackupAfterConsent = null
+                viewModelScope.launch {
+                    performDrivePhotoBackupWithToken(
+                        token = token,
+                        ticketId = pendingPhotoTarget.first,
+                        depositorName = pendingPhotoTarget.second
+                    )
+                }
+            }
         }.onFailure { err ->
             pendingAutoSyncAfterConsent = false
+            pendingDrivePhotoBackupAfterConsent = null
             _isSyncingSheets.value = false
+            _isBackingUpPhotosDrive.value = false
             postStatus(err.localizedMessage ?: "Otorisasi Google Drive/Sheets dibatalkan.")
         }
     }
@@ -1090,8 +1398,18 @@ class TimbangViewModel(
         postStatus("Memindai perangkat Karyawan di Wi-Fi / LAN yang sama...")
     }
 
+    fun updateAdminTargetSelection(selection: AdminTargetSelection) {
+        _adminTargetSelection.value = selection
+        // Persist valid selections (ALL or >=1 chosen employee) so Admin's last choice is remembered across launches
+        if (selection.selectAll || selection.selectedUids.isNotEmpty()) {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { sessionPrefs.saveLastAdminTargetSelection(selection) }
+            }
+        }
+    }
+
     fun sendInterruptAlert(
-        targetEmployeeUidOrAll: String, // "ALL" or specific employeeUid
+        selection: AdminTargetSelection,
         message: String
     ) {
         val cleanMsg = message.trim()
@@ -1104,23 +1422,24 @@ class TimbangViewModel(
         val activeDevices = _pairedDevices.value.filter { it.status == "active" }
         val peersByUid = lanPeers.value.associateBy { it.employeeUid }
 
-        val targets: List<Pair<String, String>> = if (targetEmployeeUidOrAll == "ALL") {
-            val fromDevices = activeDevices.map { it.employeeUid to it.deviceLabel }
-            val fromPeersOnly = lanPeers.value
-                .filter { p -> p.employeeUid.isNotBlank() && fromDevices.none { it.first == p.employeeUid } }
-                .map { it.employeeUid to it.deviceLabel }
-            fromDevices + fromPeersOnly
-        } else {
-            val label = peersByUid[targetEmployeeUidOrAll]?.deviceLabel
-                ?: activeDevices.firstOrNull { it.employeeUid == targetEmployeeUidOrAll }?.deviceLabel
-                ?: "HP Karyawan"
-            listOf(targetEmployeeUidOrAll to label)
-        }
+        val targets: List<Pair<String, String>> = AdminTargetSelection.resolveDispatchTargets(
+            selection = selection,
+            pairedDevices = _pairedDevices.value,
+            lanPeers = lanPeers.value
+        )
 
         if (targets.isEmpty()) {
-            postStatus("Belum ada perangkat Karyawan aktif yang terdeteksi.")
+            postStatus(
+                if (!selection.selectAll && selection.selectedUids.isEmpty()) {
+                    "Pilih minimal 1 karyawan tujuan terlebih dahulu."
+                } else {
+                    "Belum ada perangkat Karyawan aktif yang terdeteksi."
+                }
+            )
             return
         }
+
+        updateAdminTargetSelection(selection)
 
         viewModelScope.launch {
             _isBusy.value = true
@@ -1282,7 +1601,7 @@ class TimbangViewModel(
     }
 
     fun forwardInvoiceOrder(
-        targetEmployeeUidOrAll: String,
+        selection: AdminTargetSelection,
         invoiceNumber: String,
         recipientName: String,
         noteMessage: String,
@@ -1295,23 +1614,24 @@ class TimbangViewModel(
         val activeDevices = _pairedDevices.value.filter { it.status == "active" }
         val peersByUid = lanPeers.value.associateBy { it.employeeUid }
 
-        val targets: List<Pair<String, String>> = if (targetEmployeeUidOrAll == "ALL") {
-            val fromDevices = activeDevices.map { it.employeeUid to it.deviceLabel }
-            val fromPeersOnly = lanPeers.value
-                .filter { p -> p.employeeUid.isNotBlank() && fromDevices.none { it.first == p.employeeUid } }
-                .map { it.employeeUid to it.deviceLabel }
-            fromDevices + fromPeersOnly
-        } else {
-            val label = peersByUid[targetEmployeeUidOrAll]?.deviceLabel
-                ?: activeDevices.firstOrNull { it.employeeUid == targetEmployeeUidOrAll }?.deviceLabel
-                ?: "HP Karyawan"
-            listOf(targetEmployeeUidOrAll to label)
-        }
+        val targets: List<Pair<String, String>> = AdminTargetSelection.resolveDispatchTargets(
+            selection = selection,
+            pairedDevices = _pairedDevices.value,
+            lanPeers = lanPeers.value
+        )
 
         if (targets.isEmpty()) {
-            postStatus("Belum ada perangkat Karyawan aktif yang terhubung.")
+            postStatus(
+                if (!selection.selectAll && selection.selectedUids.isEmpty()) {
+                    "Pilih minimal 1 karyawan tujuan terlebih dahulu."
+                } else {
+                    "Belum ada perangkat Karyawan aktif yang terhubung."
+                }
+            )
             return
         }
+
+        updateAdminTargetSelection(selection)
 
         val cleanMessage = noteMessage.trim().ifBlank {
             if (recipientName.isNotBlank()) "Order baru: $recipientName" else "Order / Nota baru dari Admin"
@@ -1869,6 +2189,342 @@ class TimbangViewModel(
         viewModelScope.launch {
             savedScalePrefs.updateAutoWeighConfig { it.copy(zeroResetThreshold = safe) }
         }
+    }
+
+    // ==================== SMART AUDIT CAMERA & OPTIONAL OCR AUTO-WEIGH ====================
+
+    private fun activeWorkspaceAdminUid(): String {
+        val cfg = sessionConfig.value
+        return if (cfg.role == UserRole.ADMIN) currentUserId else cfg.pairedAdminUid
+    }
+
+    fun observeAuditPhotosForScope(ticketScopeId: String): kotlinx.coroutines.flow.Flow<Map<Int, AuditPhotoRecord>> {
+        return auditPhotoRepo.observePhotosForScope(ticketScopeId)
+    }
+
+    suspend fun loadAuditPhotosForTicket(ticketId: String): List<AuditPhotoRecord> {
+        val cfg = sessionConfig.value
+        val targetAdminUid = activeWorkspaceAdminUid()
+        val empFilter = if (cfg.role == UserRole.ADMIN) null else currentUserId
+        return auditPhotoRepo.loadPhotosForTicket(
+            adminUid = targetAdminUid,
+            ticketId = ticketId,
+            employeeUidFilter = empFilter
+        )
+    }
+
+    fun saveCapturedAuditPhoto(
+        ticketScopeId: String,
+        rowIndex: Int,
+        rowId: String,
+        weightKg: Double,
+        source: AuditCaptureSource,
+        webpBytes: ByteArray
+    ) {
+        val targetAdminUid = activeWorkspaceAdminUid()
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                auditPhotoRepo.saveAndSyncCapturedPhoto(
+                    adminUid = targetAdminUid,
+                    ticketScopeId = ticketScopeId,
+                    rowIndex = rowIndex,
+                    rowId = rowId,
+                    weightKg = weightKg,
+                    captureSource = source,
+                    webpBytes = webpBytes
+                )
+            }
+        }
+    }
+
+    fun deleteAuditPhotoForCell(ticketScopeId: String, rowIndex: Int) {
+        val targetAdminUid = activeWorkspaceAdminUid()
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                auditPhotoRepo.deletePhotosForCell(
+                    adminUid = targetAdminUid,
+                    ticketScopeId = ticketScopeId,
+                    rowIndex = rowIndex
+                )
+            }
+        }
+    }
+
+    fun triggerDrivePhotoBackupForTicket(ticketId: String, depositorName: String) {
+        if (sessionConfig.value.role != UserRole.ADMIN) return
+        viewModelScope.launch {
+            _isBackingUpPhotosDrive.value = true
+            when (val authState = driveSheetsSync.requestAuthorization()) {
+                is DriveAuthState.Authorized -> {
+                    performDrivePhotoBackupWithToken(authState.accessToken, ticketId, depositorName)
+                }
+                is DriveAuthState.NeedsConsent -> {
+                    pendingDrivePhotoBackupAfterConsent = ticketId to depositorName
+                    _pendingDriveConsent.value = authState.pendingIntent
+                }
+                is DriveAuthState.Error -> {
+                    _isBackingUpPhotosDrive.value = false
+                    postStatus(authState.message)
+                }
+            }
+        }
+    }
+
+    private suspend fun performDrivePhotoBackupWithToken(
+        token: String,
+        ticketId: String,
+        depositorName: String
+    ) {
+        _isBackingUpPhotosDrive.value = true
+        val cfg = sessionPrefs.current()
+        val items = auditPhotoRepo.buildDriveUploadItemsForTicket(
+            adminUid = currentUserId,
+            ticketId = ticketId,
+            depositorName = depositorName
+        )
+        driveSheetsSync.backupAuditPhotosToDrive(
+            accessToken = token,
+            existingRootFolderId = cfg.driveFolderId,
+            items = items
+        ).onSuccess { result ->
+            if (result.folderId.isNotBlank() && result.folderId != cfg.driveFolderId) {
+                sessionPrefs.saveDriveSheetsConfig(result.folderId, cfg.spreadsheetId)
+            }
+            auditPhotoRepo.markDriveBackedUp(result.uploadedPhotoIds)
+            postStatus(result.message)
+        }.onFailure { err ->
+            postStatus("Backup foto ke Google Drive gagal: ${err.localizedMessage}")
+        }
+        _isBackingUpPhotosDrive.value = false
+    }
+
+    fun setOcrWeighMode(mode: OcrWeighMode) {
+        viewModelScope.launch {
+            ocrWeighPrefs.updateConfig { it.copy(mode = mode) }
+            // Avoid dual auto-fill conflict: pause BLE full-auto when Camera OCR Auto-Cycle is enabled
+            if (mode == OcrWeighMode.AUTO_CYCLE && bleUiState.value.autoWeighConfig.autoWeighEnabled) {
+                savedScalePrefs.updateAutoWeighConfig { it.copy(autoWeighEnabled = false) }
+            }
+        }
+    }
+
+    fun updateOcrWeighConfig(transform: (OcrWeighConfig) -> OcrWeighConfig) {
+        viewModelScope.launch {
+            ocrWeighPrefs.updateConfig(transform)
+        }
+    }
+
+    fun saveOcrCalibration(
+        lockedRoiRect: NormalizedRect?,
+        cameraZoomRatio: Float,
+        lcdContrastBoostEnabled: Boolean
+    ) {
+        viewModelScope.launch {
+            ocrWeighPrefs.updateConfig {
+                it.copy(
+                    lockedRoiRect = lockedRoiRect,
+                    cameraZoomRatio = cameraZoomRatio.coerceIn(1.0f, 8.0f),
+                    lcdContrastBoostEnabled = lcdContrastBoostEnabled
+                )
+            }
+        }
+    }
+
+    fun updateWorkspaceCameraPolicy(
+        allowEmployeeCameraControl: Boolean? = null,
+        globalOcrContributeEnabled: Boolean? = null
+    ) {
+        val adminUid = activeWorkspaceAdminUid()
+        if (adminUid.isBlank()) return
+        val current = _workspaceCameraPolicy.value
+        val updated = current.copy(
+            allowEmployeeCameraControl = allowEmployeeCameraControl ?: current.allowEmployeeCameraControl,
+            globalOcrContributeEnabled = globalOcrContributeEnabled ?: current.globalOcrContributeEnabled,
+            updatedAtMillis = System.currentTimeMillis()
+        )
+        _workspaceCameraPolicy.value = updated
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { ocrWeighPrefs.saveCachedCameraPolicy(updated) }
+            firestoreRepo.saveWorkspaceCameraPolicy(adminUid, updated).onSuccess {
+                val msg = when {
+                    allowEmployeeCameraControl == true -> "Karyawan diizinkan melihat pratinjau & atur Bidik LCD."
+                    allowEmployeeCameraControl == false -> "Kamera karyawan dikunci otomatis pada mode Hide (latar belakang)."
+                    globalOcrContributeEnabled == true -> "Kontribusi pembelajaran OCR Cloud Global diaktifkan."
+                    globalOcrContributeEnabled == false -> "Kontribusi upload Cloud Global dimatikan (tetap menerima model global)."
+                    else -> "Kebijakan kamera & OCR diperbarui."
+                }
+                postStatus(msg)
+            }.onFailure { err ->
+                postStatus("Gagal menyimpan kebijakan kamera: ${err.localizedMessage}")
+            }
+        }
+    }
+
+    /**
+     * Silently learns from every confirmed weight across Manual, Voice, BLE, OCR, cell overwrite,
+     * and Gemini Vision verification — updates the local shard, merges into the Global Cloud model,
+     * and uploads to `/globalOcrShards/{uid}` when Global OCR contribution is active.
+     */
+    fun recordSilentOcrLearning(
+        commodityId: String?,
+        confirmedWeightKg: Double,
+        rawOcrText: String? = null,
+        commodityName: String? = null
+    ) {
+        if (!confirmedWeightKg.isFinite() || confirmedWeightKg <= 0.0 || confirmedWeightKg > 10_000.0) return
+        val normalizedCommKey = OcrVisualExemplarMatcher.normalizeCommodityKey(commodityName)
+            .ifBlank { commodityId.orEmpty() }
+        val updatedShard = OcrHistoricalLearningEngine.learnFromConfirmedWeight(
+            current = _localOcrShard.value,
+            commodityId = normalizedCommKey.ifBlank { null },
+            confirmedWeightKg = confirmedWeightKg,
+            rawOcrText = rawOcrText
+        )
+        _localOcrShard.value = updatedShard
+        recomputeActiveGlobalOcrModel()
+        scheduleOcrProfilePersistence(activeWorkspaceAdminUid(), updatedShard)
+    }
+
+    /**
+     * Uploads a supervised visual LCD crop exemplar (tiny LCD-only WebP + 128-bit perceptual hash +
+     * raw OCR + confirmed ground-truth weight + commodity name — zero ticket PII) into the Global
+     * Cloud OCR learning database so ALL app users benefit immediately.
+     */
+    fun contributeGlobalVisualExemplar(
+        weightKg: Double,
+        rawOcrText: String?,
+        commodityName: String?,
+        captureSource: String,
+        visualHashHex: String,
+        lcdCropWebpBase64: String,
+        forceImmediate: Boolean = false
+    ) {
+        if (!_workspaceCameraPolicy.value.globalOcrContributeEnabled) return
+        if (!weightKg.isFinite() || weightKg <= 0.0 || weightKg > 10_000.0) return
+        val now = SystemClock.elapsedRealtime()
+        if (!forceImmediate && now - lastExemplarUploadRealtimeMs < 6_000L) return
+        lastExemplarUploadRealtimeMs = now
+
+        val formatted = WeighingCalculator.formatKg(weightKg)
+        viewModelScope.launch(Dispatchers.IO) {
+            firestoreRepo.saveOwnGlobalOcrExemplar(
+                weightKg = weightKg,
+                formattedWeight = formatted,
+                rawOcrText = rawOcrText.orEmpty(),
+                commodityName = commodityName.orEmpty(),
+                visualHashHex = visualHashHex,
+                lcdCropWebpBase64 = lcdCropWebpBase64,
+                captureSource = captureSource
+            )
+        }
+    }
+
+    /**
+     * Feeds a captured indicator bounding box from an Employee phone (even in hidden background mode)
+     * into the autonomous Auto-ROI learner so the phone locks onto the scale LCD automatically.
+     */
+    fun observeEmployeeAutoRoiCapture(
+        detectedBox: NormalizedRect?,
+        confirmedWeightKg: Double,
+        detectedWeightKg: Double?
+    ) {
+        if (detectedBox == null || confirmedWeightKg <= 0.0) return
+        val prev = _autoLearnedEmployeeRoi.value
+        val next = employeeAutoRoiLearner.observeCaptureIndicatorBox(
+            detectedBox = detectedBox,
+            confirmedWeightKg = confirmedWeightKg,
+            detectedWeightKg = detectedWeightKg
+        )
+        if (next != null && next != prev) {
+            _autoLearnedEmployeeRoi.value = next
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { ocrWeighPrefs.saveAutoLearnedRoi(next) }
+            }
+        }
+    }
+
+    /**
+     * Optional on-demand Gemini Vision LCD verification ("Cek AI") for blurry/glared/distant screens.
+     * Injects up to 3 relevant Global Cloud visual LCD exemplars as multimodal few-shot examples,
+     * transparently reports real errors, and automatically feeds verified visual exemplars back
+     * into the Global Cloud OCR learning database for all app users.
+     */
+    fun verifyScaleDisplayWithGeminiVision(
+        bitmap: Bitmap,
+        commodityId: String?,
+        commodityName: String?,
+        lastRawOcrText: String?,
+        onVerifiedWeight: (Double) -> Unit
+    ) {
+        ocrVisionVerifyJob?.cancel()
+        ocrVisionVerifyJob = viewModelScope.launch {
+            _ocrVisionVerifyState.value = OcrVisionVerifyState.Analyzing
+            try {
+                val profile = _ocrLearningProfile.value
+                val normalizedCommKey = OcrVisualExemplarMatcher.normalizeCommodityKey(commodityName)
+                    .ifBlank { commodityId.orEmpty() }
+                val prior = normalizedCommKey.takeIf { it.isNotBlank() }?.let { profile.commodityPriors[it] }
+                val liveHash = withContext(Dispatchers.Default) {
+                    runCatching { Lcd7SegmentPreprocessor.computePerceptualHashHex(bitmap) }.getOrNull()
+                }
+                val fewShot = OcrVisualExemplarMatcher.selectFewShotExemplars(
+                    exemplars = _globalOcrExemplars.value,
+                    commodityName = commodityName,
+                    liveRawOcrText = lastRawOcrText,
+                    liveHashHex = liveHash,
+                    maxCount = 3
+                )
+                val result = scaleVisionReader.readScaleDisplay(
+                    bitmap = bitmap,
+                    commodityName = commodityName,
+                    commodityPrior = prior,
+                    profile = profile,
+                    fewShotExemplars = fewShot
+                )
+                result.onSuccess { read ->
+                    _ocrVisionVerifyState.value = OcrVisionVerifyState.Success(
+                        weightKg = read.weightKg,
+                        rawDisplayText = read.rawDisplayText,
+                        confidence = read.confidence,
+                        unit = read.unit
+                    )
+                    // Close the global learning loop: train both statistical shard AND visual LCD exemplar!
+                    recordSilentOcrLearning(
+                        commodityId = commodityId,
+                        confirmedWeightKg = read.weightKg,
+                        rawOcrText = lastRawOcrText?.takeIf { it.isNotBlank() } ?: read.rawDisplayText,
+                        commodityName = commodityName
+                    )
+                    val visualPayload = withContext(Dispatchers.Default) {
+                        runCatching { Lcd7SegmentPreprocessor.extractVisualExemplarPayload(bitmap, null) }.getOrNull()
+                    }
+                    if (visualPayload != null) {
+                        contributeGlobalVisualExemplar(
+                            weightKg = read.weightKg,
+                            rawOcrText = lastRawOcrText?.takeIf { it.isNotBlank() } ?: read.rawDisplayText,
+                            commodityName = commodityName,
+                            captureSource = "GEMINI_VISION",
+                            visualHashHex = visualPayload.visualHashHex,
+                            lcdCropWebpBase64 = visualPayload.lcdCropWebpBase64,
+                            forceImmediate = true
+                        )
+                    }
+                    onVerifiedWeight(read.weightKg)
+                }.onFailure { err ->
+                    _ocrVisionVerifyState.value = OcrVisionVerifyState.Error(
+                        err.localizedMessage ?: "Gagal memverifikasi angka timbangan dengan AI."
+                    )
+                }
+            } finally {
+                if (!bitmap.isRecycled) {
+                    bitmap.recycle()
+                }
+            }
+        }
+    }
+
+    fun clearOcrVisionVerifyState() {
+        _ocrVisionVerifyState.value = OcrVisionVerifyState.Idle
     }
 
     fun postStatus(msg: String) {
